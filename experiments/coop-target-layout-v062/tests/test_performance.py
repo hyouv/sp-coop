@@ -137,6 +137,68 @@ class PerformanceChecks(unittest.TestCase):
         v0=torch.cat([g.reshape(-1) for g in g0]);v1=torch.cat([g.reshape(-1) for g in g1])
         self.assertLess(float((v1-v0).norm()/v0.norm().clamp_min(1e-8)),1e-5)
 
+
+    def _collect_minibatch_grads(self,*,microbatch,vectorized,bf16,device):
+        from layout_rl.performance import configure_performance
+        f,rows,cfg=repository.RepositoryLearningChecks().fixture()
+        model=f.model.to(device).train()
+        configure_performance(model,{'performance':{'vectorized_embeddings':vectorized}})
+        batch_rows=[deepcopy(r) for _ in range(2) for r in rows]
+        ep=[deepcopy(rows) for _ in range(2)]
+        flat,adv,returns=repo.advantages(ep,cfg)
+        prepared=[dict(r,returns=float(returns[i])) for i,r in enumerate(flat)]
+        n=len(prepared);nstrat=sum(repo.strategic(r) for r in prepared)
+        adv_d=adv.to(device);ret_d=returns.to(device)
+        refs_d=torch.tensor([float(r['old_log_prob']) for r in prepared],device=device)
+        model.zero_grad(set_to_none=True)
+        lps=[];losses=[]
+        for start in range(0,n,microbatch):
+            sub=slice(start,start+microbatch)
+            subrows=prepared[sub]
+            b=prepare_batch(subrows)
+            b['observations']=tuple(t.to(device) for t in b['observations'])
+            b['restore']=b['restore'].to(device)
+            for br in b['branches']:
+                br['indices']=br['indices'].to(device)
+                if br['kind']=='economy':
+                    br['tensors']={k:v.to(device) for k,v in br['tensors'].items()}
+                else:
+                    br['tensors']['layout']={k:v.to(device) if isinstance(v,torch.Tensor) else v for k,v in br['tensors']['layout'].items()}
+            with torch.amp.autocast('cuda',dtype=torch.bfloat16) if (bf16 and str(device).startswith('cuda')) else torch.enable_grad():
+                out=evaluate_prepared(model,b)
+                loss,info=repo.objective(out,subrows,adv_d[sub],ret_d[sub],cfg,refs_d[sub],n,nstrat)
+            w=len(subrows)/n
+            (loss*w).backward()
+            lps.append(out['log_prob'].detach().float().cpu())
+            losses.append(float(loss.detach())*w)
+        grads=torch.cat([p.grad.detach().float().cpu().reshape(-1) for p in model.parameters() if p.requires_grad and p.grad is not None])
+        return torch.cat(lps),sum(losses),grads
+
+    def test_microbatch_and_vectorized_embeddings_fp32_strict_parity(self):
+        lp0,loss0,g0=self._collect_minibatch_grads(microbatch=2,vectorized=False,bf16=False,device='cpu')
+        lp1,loss1,g1=self._collect_minibatch_grads(microbatch=4,vectorized=True,bf16=False,device='cpu')
+        rel_l2=float((g1-g0).norm()/g0.norm().clamp_min(1e-8))
+        self.assertLess(rel_l2,1e-5)
+        self.assertLess(float((lp1-lp0).abs().max()),1e-5)
+        self.assertLess(abs(loss1-loss0),1e-5)
+
+    @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
+    def test_microbatch_and_vectorized_embeddings_bf16_stability_parity(self):
+        import json
+        from layout_rl.runtime import ROOT
+        from layout_rl.experiment import validate_config
+        cfg=json.loads((ROOT/'config/ppo-60workers-perf.json').read_text(encoding='utf-8'))
+        validate_config(cfg)
+        self.assertEqual(cfg['microbatch'],512)
+        lp0,loss0,g0=self._collect_minibatch_grads(microbatch=2,vectorized=False,bf16=True,device='cuda')
+        lp1,loss1,g1=self._collect_minibatch_grads(microbatch=4,vectorized=True,bf16=True,device='cuda')
+        cos=float(torch.nn.functional.cosine_similarity(g0.unsqueeze(0),g1.unsqueeze(0)))
+        kl=float(0.5*(lp1-lp0).square().mean())
+        self.assertGreater(cos,0.995)
+        self.assertLess(kl,1e-3)
+        self.assertLess(abs(loss1-loss0),5e-3)
+
 if __name__=='__main__':unittest.main()
+
 
 
