@@ -61,19 +61,22 @@ def evaluate_prepared(model,batch,*,compute_value=True):
         t=branch['tensors'];indices=branch['indices']
         h=h_all.index_select(0,indices);value=values.index_select(0,indices)
         if branch['kind']=='economy':
-            out=model.evaluate_batch(t,encoded=(h,value))
+            out=model.evaluate_batch(t,encoded=(h,value),compute_preds=False)
             out['full_entropy']=out['entropy']
             out['entropy']=out['type_ent']+out['band_ent']+.5*out['src_ent']+.15*out['tgt_ent']+.15*out['opt_ent']
         else:
-            keys,hidden=model._layout_context(h);record=t['layout'];b=len(h)
-            lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp);index=torch.arange(b,device=h.device)
-            for step in range(len(record['active'])):
-                active=record['active'][step];selected=record['choices'][step]
-                logits,unit=model._layout_logits(h,keys,hidden,record['source'][step],record['entity'][step],record['kind'][step])
-                logs=F.log_softmax(logits.float().masked_fill(~record['masks'][step],-1e9),-1)
-                lp=lp+logs.gather(1,selected[:,None]).squeeze(1)*active
-                entropy=entropy-(logs*logs.exp()).sum(-1)*active
-                hidden=torch.where(active[:,None],model.layout_gru(unit+keys[index,selected],hidden),hidden)
+            keys,hidden=model._layout_context(h);record=t['layout'];b=len(h);steps=len(record['active'])
+            lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp)
+            if steps:
+                index=torch.arange(b,device=h.device);scale=math.sqrt(model.layout_width)
+                units=model.layout_unit(h[index[None,:],record['source']]+model.entity_emb(record['entity'])+model.layout_kind(record['kind']))
+                for step in range(steps):
+                    active=record['active'][step];selected=record['choices'][step];unit=units[step]
+                    logits=torch.einsum('bd,bkd->bk',torch.tanh(unit+hidden),keys)/scale
+                    logs=F.log_softmax(logits.float().masked_fill(~record['masks'][step],-1e9),-1)
+                    lp=lp+logs.gather(1,selected[:,None]).squeeze(1)*active
+                    entropy=entropy-(logs*logs.exp()).sum(-1)*active
+                    hidden=torch.where(active[:,None],model.layout_gru(unit+keys[index,selected],hidden),hidden)
             out=dict(log_prob=lp,entropy=entropy/record['lengths'].clamp_min(1),value=value)
             out['full_entropy']=out['entropy']
         outputs.append(out)

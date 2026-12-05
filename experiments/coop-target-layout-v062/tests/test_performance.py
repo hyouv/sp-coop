@@ -307,7 +307,35 @@ class PerformanceChecks(unittest.TestCase):
             for a,b in zip(fast,slow):
                 torch.testing.assert_close(a,b[:-1].reshape(4,5,122,*b.shape[2:])[:,:,:121].reshape(4,605,*b.shape[2:]),rtol=0,atol=0)
 
+
+    def test_evaluate_prepared_vectorized_layout_and_no_preds_matches_reference(self):
+        f,rows,_=repository.RepositoryLearningChecks().fixture()
+        model=f.model.cpu().eval()
+        for r in rows:r['returns']=0.
+        batch=prepare_batch(rows)
+        with torch.no_grad():
+            actual=evaluate_prepared(model,batch)
+            # Compare layout branch directly against model.evaluate_layout
+            lay_rows=[r for r in rows if r['kind']=='layout']
+            lay_idx=[i for i,r in enumerate(rows) if r['kind']=='layout']
+            cat,cont,valid=batch['observations'][0][lay_idx],batch['observations'][1][lay_idx],batch['observations'][2][lay_idx]
+            ev_lay=model.evaluate_layout(cat.long(),cont,valid,[r['layout'] for r in lay_rows])
+            for k in ('log_prob','entropy','value'):
+                torch.testing.assert_close(actual[k][lay_idx],ev_lay[k],rtol=1e-5,atol=1e-5)
+            # Compare economy branch with compute_preds=True vs False
+            econ_br=[b for b in batch['branches'] if b['kind']=='economy'][0]
+            econ_idx=econ_br['indices']
+            h=model.encode_tokens(batch['observations'][0].long(),batch['observations'][1],batch['observations'][2])
+            val=model.predict_values(h[:,1])
+            enc=(h.index_select(0,econ_idx),val.index_select(0,econ_idx))
+            out_preds=model.evaluate_batch(econ_br['tensors'],encoded=enc,compute_preds=True)
+            out_nopreds=model.evaluate_batch(econ_br['tensors'],encoded=enc,compute_preds=False)
+            self.assertIn('pred_type',out_preds);self.assertNotIn('pred_type',out_nopreds)
+            for k in ('log_prob','value','type_ent','src_ent','band_ent','tgt_ent','opt_ent'):
+                torch.testing.assert_close(out_nopreds[k],out_preds[k],rtol=0,atol=0)
+
 if __name__=='__main__':unittest.main()
+
 
 
 

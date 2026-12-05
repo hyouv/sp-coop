@@ -706,6 +706,7 @@ class StrongholdPolicyNet(nn.Module):
         *,
         label_smoothing: float = 0.0,
         encoded: tuple[torch.Tensor, torch.Tensor] | None = None,
+        compute_preds: bool = True,
     ) -> dict[str, torch.Tensor]:
         """Fully vectorized evaluation of a batch of composite actions for BC & Masked PPO."""
         cat_ids = batch.get("cat_ids")
@@ -788,13 +789,7 @@ class StrongholdPolicyNet(nn.Module):
         else:
             bc_loss = -joint_lp
 
-        pred_type = type_logits.float().masked_fill(~type_mask, -1e9).argmax(dim=-1)
-        pred_src = src_logits.float().masked_fill(~src_mask, -1e9).argmax(dim=-1)
-        pred_band = band_logits.float().masked_fill(~band_mask, -1e9).argmax(dim=-1)
-        pred_tgt = tgt_logits.float().masked_fill(~tgt_mask, -1e9).argmax(dim=-1)
-        pred_opt = opt_logits.float().masked_fill(~opt_mask, -1e9).argmax(dim=-1)
-
-        return {
+        out = {
             "log_prob": joint_lp,
             "bc_loss": bc_loss,
             "entropy": joint_ent,
@@ -809,10 +804,14 @@ class StrongholdPolicyNet(nn.Module):
             "lp_band": lp_band,
             "lp_tgt": lp_tgt,
             "lp_opt": lp_opt,
-            "pred_type": pred_type,
-            "pred_src": pred_src,
-            "pred_band": pred_band,
-            "pred_tgt": pred_tgt,
-            "pred_opt": pred_opt,
         }
+        if compute_preds:
+            out.update({
+                "pred_type": type_logits.float().masked_fill(~type_mask, -1e9).argmax(dim=-1),
+                "pred_src": src_logits.float().masked_fill(~src_mask, -1e9).argmax(dim=-1),
+                "pred_band": band_logits.float().masked_fill(~band_mask, -1e9).argmax(dim=-1),
+                "pred_tgt": tgt_logits.float().masked_fill(~tgt_mask, -1e9).argmax(dim=-1),
+                "pred_opt": opt_logits.float().masked_fill(~opt_mask, -1e9).argmax(dim=-1),
+            })
+        return out
 
