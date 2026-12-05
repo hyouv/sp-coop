@@ -76,6 +76,8 @@ class TargetPolicy(CoopPolicy):
         self.layout_gru=nn.GRUCell(w,w)
         self.layout_width=w
         self.catalog=catalog
+        self.cpu_layout_decode=True
+        self._cpu_gru_cache=None
         self.configure_trainable('full')
 
     def randomize_all(self):
@@ -99,54 +101,107 @@ class TargetPolicy(CoopPolicy):
         logits=torch.einsum('bd,bkd->bk',torch.tanh(unit+hidden),keys)/math.sqrt(self.layout_width)
         return logits,unit
 
+    def _cpu_layout_gru_weights(self):
+        weights=(self.layout_gru.weight_ih,self.layout_gru.weight_hh,self.layout_gru.bias_ih,self.layout_gru.bias_hh)
+        key=tuple((id(w),w._version) for w in weights)
+        if self._cpu_gru_cache is None or self._cpu_gru_cache[0]!=key:
+            self._cpu_gru_cache=(key,tuple(w.detach().float().cpu() for w in weights))
+        return self._cpu_gru_cache[1]
+
     @torch.no_grad()
-    def act_layout(self,cat,cont,valid,specs,rngs,*,temperature=1.,device='cuda',bf16=False,encoded=None):
+    def act_layout(self,cat,cont,valid,specs,rngs,*,temperature=1.,device='cuda',bf16=False,encoded=None,decode_on_cpu=None):
         if temperature<0:raise ValueError('Sampling temperature must be nonnegative')
         rows=[expand_spec(s,self.catalog) for s in specs]
         used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows]
-        lengths=[len(x) for x in rows];b=len(rows)
-        lp=torch.zeros(b,device=device);entropy=torch.zeros_like(lp)
+        lengths=[len(x) for x in rows];b=len(rows);max_steps=max(lengths,default=0)
         with amp_autocast(device,bf16):
             if encoded is None:
                 h=self.encode_tokens(cat.to(device),cont.to(device),valid.to(device))
                 values=self.predict_values(h[:,1]).clone()
             else:h,values=encoded
             keys,hidden=self._layout_context(h)
-            for step in range(max(lengths,default=0)):
-                active=torch.tensor([step<n for n in lengths],device=device)
-                source=torch.tensor([r[step]['source'] if step<len(r) else 0 for r in rows],device=device)
-                entity=torch.tensor([r[step]['entity'] if step<len(r) else 0 for r in rows],device=device)
-                kind=torch.tensor([r[step]['kind'] if step<len(r) else 0 for r in rows],device=device)
+        use_cpu=(self.cpu_layout_decode if decode_on_cpu is None else bool(decode_on_cpu)) and h.device.type!='cpu'
+        if max_steps>0 and use_cpu:
+            source_cpu=torch.zeros((b,max_steps),dtype=torch.long)
+            entity_cpu=torch.zeros((b,max_steps),dtype=torch.long)
+            kind_cpu=torch.zeros((b,max_steps),dtype=torch.long)
+            for i,r in enumerate(rows):
+                for step,item in enumerate(r):
+                    source_cpu[i,step]=item['source'];entity_cpu[i,step]=item['entity'];kind_cpu[i,step]=item['kind']
+            source_dev=source_cpu.to(h.device);entity_dev=entity_cpu.to(h.device);kind_dev=kind_cpu.to(h.device)
+            b_idx=torch.arange(b,device=h.device)[:,None]
+            with amp_autocast(device,bf16):
+                units=self.layout_unit(h[b_idx,source_dev]+self.entity_emb(entity_dev)+self.layout_kind(kind_dev))
+            keys_cpu=keys.float().cpu();hidden_cpu=hidden.float().cpu();units_cpu=units.float().cpu()
+            values_list=values.float().cpu().tolist()
+            w_ih,w_hh,b_ih,b_hh=self._cpu_layout_gru_weights()
+            scale=math.sqrt(self.layout_width);ar_cpu=torch.arange(b)
+            lp_cpu=torch.zeros(b,dtype=torch.float32);ent_cpu=torch.zeros(b,dtype=torch.float32)
+            for step in range(max_steps):
+                active=torch.tensor([step<n for n in lengths],dtype=torch.bool)
                 cpu_mask=np.zeros((b,145),bool)
                 for i,r in enumerate(rows):
                     if step<len(r):cpu_mask[i]=choice_mask(r[step],specs[i],used[i],ops[i])
                     else:cpu_mask[i,STASH]=True
-                mask=torch.from_numpy(cpu_mask).to(device)
-                logits,unit=self._layout_logits(h,keys,hidden,source,entity,kind)
-                raw=logits.float().masked_fill(~mask,-1e9);logs=F.log_softmax(raw,-1)
+                mask_cpu=torch.from_numpy(cpu_mask)
+                logits=torch.einsum('bd,bkd->bk',torch.tanh(units_cpu[:,step]+hidden_cpu),keys_cpu)/scale
+                raw=logits.masked_fill(~mask_cpu,-1e9);logs=F.log_softmax(raw,-1)
                 if temperature==0:selected=raw.argmax(-1)
                 else:
-                    probs=F.softmax((logits.float()/temperature).masked_fill(~mask,-1e9),-1)
-                    uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],device=device,dtype=torch.float32).clamp(1e-7,1-1e-7)
+                    probs=F.softmax((logits/temperature).masked_fill(~mask_cpu,-1e9),-1)
+                    uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],dtype=torch.float32).clamp(1e-7,1-1e-7)
                     selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
-                lp+=logs.gather(1,selected[:,None]).squeeze(1)*active
-                entropy+=-(logs*logs.exp()).sum(-1)*active
-                next_hidden=self.layout_gru(unit+keys[torch.arange(b,device=device),selected],hidden)
-                hidden=torch.where(active[:,None],next_hidden,hidden)
-                for i,choice in enumerate(selected.cpu().tolist()):
+                lp_cpu+=logs.gather(1,selected[:,None]).squeeze(1)*active
+                ent_cpu+=-(logs*logs.exp()).sum(-1)*active
+                next_hidden=torch._VF.gru_cell(units_cpu[:,step]+keys_cpu[ar_cpu,selected],hidden_cpu,w_ih,w_hh,b_ih,b_hh)
+                hidden_cpu=torch.where(active[:,None],next_hidden,hidden_cpu)
+                for i,choice in enumerate(selected.tolist()):
                     if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
                     if step>=lengths[i]:continue
                     choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()))
                     if rows[i][step]['kind']==0:ops[i].append(choice)
                     if choice!=STASH:used[i].add(choice//4)
+            lp_list=lp_cpu.tolist()
+            ent_list=(ent_cpu/torch.tensor(lengths,dtype=torch.float32).clamp_min(1)).tolist()
+        else:
+            lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp)
+            with amp_autocast(device,bf16):
+                for step in range(max_steps):
+                    active=torch.tensor([step<n for n in lengths],device=h.device)
+                    source=torch.tensor([r[step]['source'] if step<len(r) else 0 for r in rows],device=h.device)
+                    entity=torch.tensor([r[step]['entity'] if step<len(r) else 0 for r in rows],device=h.device)
+                    kind=torch.tensor([r[step]['kind'] if step<len(r) else 0 for r in rows],device=h.device)
+                    cpu_mask=np.zeros((b,145),bool)
+                    for i,r in enumerate(rows):
+                        if step<len(r):cpu_mask[i]=choice_mask(r[step],specs[i],used[i],ops[i])
+                        else:cpu_mask[i,STASH]=True
+                    mask=torch.from_numpy(cpu_mask).to(h.device)
+                    logits,unit=self._layout_logits(h,keys,hidden,source,entity,kind)
+                    raw=logits.float().masked_fill(~mask,-1e9);logs=F.log_softmax(raw,-1)
+                    if temperature==0:selected=raw.argmax(-1)
+                    else:
+                        probs=F.softmax((logits.float()/temperature).masked_fill(~mask,-1e9),-1)
+                        uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],device=h.device,dtype=torch.float32).clamp(1e-7,1-1e-7)
+                        selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
+                    lp+=logs.gather(1,selected[:,None]).squeeze(1)*active
+                    entropy+=-(logs*logs.exp()).sum(-1)*active
+                    next_hidden=self.layout_gru(unit+keys[torch.arange(b,device=h.device),selected],hidden)
+                    hidden=torch.where(active[:,None],next_hidden,hidden)
+                    for i,choice in enumerate(selected.cpu().tolist()):
+                        if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
+                        if step>=lengths[i]:continue
+                        choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()))
+                        if rows[i][step]['kind']==0:ops[i].append(choice)
+                        if choice!=STASH:used[i].add(choice//4)
+            lp_list=lp.cpu().tolist();values_list=values.float().cpu().tolist()
+            ent_list=(entropy/torch.tensor(lengths,device=h.device).clamp_min(1)).cpu().tolist()
         records=[]
         for i,r in enumerate(rows):
             records.append(dict(source=torch.tensor([x['source'] for x in r],dtype=torch.long),
                 entity=torch.tensor([x['entity'] for x in r],dtype=torch.long),kind=torch.tensor([x['kind'] for x in r],dtype=torch.long),
                 choices=torch.tensor(choices[i],dtype=torch.long),masks=torch.stack(masks[i]) if masks[i] else torch.empty((0,145),dtype=torch.bool)))
         return dict(plans=[decoded_plan(s,r,c) for s,r,c in zip(specs,rows,choices)],records=records,
-            log_prob=lp.cpu().tolist(),value=values.float().cpu().tolist(),
-            entropy=(entropy/torch.tensor(lengths,device=device).clamp_min(1)).cpu().tolist())
+            log_prob=lp_list,value=values_list,entropy=ent_list)
 
     def evaluate_layout(self,cat,cont,valid,records):
         h=self.encode_tokens(cat,cont,valid);value=self.predict_values(h[:,1]).clone()

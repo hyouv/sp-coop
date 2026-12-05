@@ -9,3 +9,5 @@ def configure_performance(model,cfg):
     for module in model.modules():
         if hasattr(module,'vectorized_embeddings'):
             module.vectorized_embeddings=bool(options.get('vectorized_embeddings',False))
+    if hasattr(model,'cpu_layout_decode'):
+        model.cpu_layout_decode=bool(options.get('cpu_layout_decode',True))

@@ -86,4 +86,35 @@ class PerformanceChecks(unittest.TestCase):
         padded['src_mask'][-1]=True
         with self.assertRaises(ValueError):prepare_batch([padded])
 
+
+    @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
+    def test_cpu_layout_decode_matches_gpu_fp32_and_bf16(self):
+        import numpy as np
+        from layout_rl.observation import encode_observation,pack_observations
+        f=legacy.LearningChecks();f.setUp();model=f.model.cuda().eval()
+        frame=f.fixture['layout'];raw,_=encode_observation(frame,f.catalog,[0]*4,True)
+        spec=frame['layout_spec'];pk=pack_observations([raw])
+        specs=[spec,spec];cat=pk[0].repeat(2,1,1);cont=pk[1].repeat(2,1,1);valid=pk[2].repeat(2,1)
+        out_cpu=model.act_layout(cat,cont,valid,specs,[np.random.default_rng(7),np.random.default_rng(8)],temperature=1.,device='cuda',bf16=False,decode_on_cpu=True)
+        out_gpu=model.act_layout(cat,cont,valid,specs,[np.random.default_rng(7),np.random.default_rng(8)],temperature=1.,device='cuda',bf16=False,decode_on_cpu=False)
+        self.assertEqual(out_cpu['plans'],out_gpu['plans'])
+        for a,b in zip(out_cpu['log_prob'],out_gpu['log_prob']):self.assertAlmostEqual(a,b,places=5)
+        for a,b in zip(out_cpu['value'],out_gpu['value']):self.assertAlmostEqual(a,b,places=5)
+        for a,b in zip(out_cpu['entropy'],out_gpu['entropy']):self.assertAlmostEqual(a,b,places=5)
+        out_bf16=model.act_layout(cat,cont,valid,specs,[np.random.default_rng(7),np.random.default_rng(8)],temperature=1.,device='cuda',bf16=True,decode_on_cpu=True)
+        rows=[dict(kind='layout',raw_observation=tuple(torch.from_numpy(x) for x in raw),layout=out_bf16['records'][i],a_type=-1,returns=0.) for i in range(2)]
+        batch=prepare_batch(rows);batch['observations']=tuple(t.cuda() for t in batch['observations'])
+        batch['branches'][0]['tensors']['layout']={k:v.cuda() if isinstance(v,torch.Tensor) else v for k,v in batch['branches'][0]['tensors']['layout'].items()}
+        batch['branches'][0]['indices']=batch['branches'][0]['indices'].cuda();batch['restore']=batch['restore'].cuda()
+        with torch.no_grad(),torch.amp.autocast('cuda',dtype=torch.bfloat16):ev=evaluate_prepared(model,batch)
+        for i in range(2):self.assertLess(abs(out_bf16['log_prob'][i]-float(ev['log_prob'][i])),1e-2)
+
+    def test_cpu_layout_gru_cache_refreshes_after_weight_update(self):
+        f,_,_=repository.RepositoryLearningChecks().fixture()
+        before=tuple(t.clone() for t in f.model._cpu_layout_gru_weights())
+        with torch.no_grad():f.model.layout_gru.weight_ih.add_(0.25)
+        after=f.model._cpu_layout_gru_weights()
+        torch.testing.assert_close(after[0],before[0]+0.25,rtol=1e-6,atol=1e-6)
+
 if __name__=='__main__':unittest.main()
+
