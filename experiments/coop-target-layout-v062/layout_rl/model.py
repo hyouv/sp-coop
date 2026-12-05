@@ -109,19 +109,15 @@ class TargetPolicy(CoopPolicy):
         return self._cpu_gru_cache[1]
 
     @torch.no_grad()
-    def act_layout(self,cat,cont,valid,specs,rngs,*,temperature=1.,device='cuda',bf16=False,encoded=None,decode_on_cpu=None):
-        if temperature<0:raise ValueError('Sampling temperature must be nonnegative')
+    def prepare_layout_cpu(self,specs,*,encoded,device='cuda',bf16=False):
         rows=[expand_spec(s,self.catalog) for s in specs]
-        used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows]
         lengths=[len(x) for x in rows];b=len(rows);max_steps=max(lengths,default=0)
+        h,values=encoded
+        values_list=values.float().cpu().tolist()
+        if max_steps==0:
+            return dict(rows=rows,lengths=lengths,max_steps=0,values_list=values_list)
         with amp_autocast(device,bf16):
-            if encoded is None:
-                h=self.encode_tokens(cat.to(device),cont.to(device),valid.to(device))
-                values=self.predict_values(h[:,1]).clone()
-            else:h,values=encoded
             keys,hidden=self._layout_context(h)
-        use_cpu=(self.cpu_layout_decode if decode_on_cpu is None else bool(decode_on_cpu)) and h.device.type!='cpu'
-        if max_steps>0 and use_cpu:
             source_cpu=torch.zeros((b,max_steps),dtype=torch.long)
             entity_cpu=torch.zeros((b,max_steps),dtype=torch.long)
             kind_cpu=torch.zeros((b,max_steps),dtype=torch.long)
@@ -130,11 +126,19 @@ class TargetPolicy(CoopPolicy):
                     source_cpu[i,step]=item['source'];entity_cpu[i,step]=item['entity'];kind_cpu[i,step]=item['kind']
             source_dev=source_cpu.to(h.device);entity_dev=entity_cpu.to(h.device);kind_dev=kind_cpu.to(h.device)
             b_idx=torch.arange(b,device=h.device)[:,None]
-            with amp_autocast(device,bf16):
-                units=self.layout_unit(h[b_idx,source_dev]+self.entity_emb(entity_dev)+self.layout_kind(kind_dev))
-            keys_cpu=keys.float().cpu();hidden_cpu=hidden.float().cpu();units_cpu=units.float().cpu()
-            values_list=values.float().cpu().tolist()
-            w_ih,w_hh,b_ih,b_hh=self._cpu_layout_gru_weights()
+            units=self.layout_unit(h[b_idx,source_dev]+self.entity_emb(entity_dev)+self.layout_kind(kind_dev))
+        return dict(rows=rows,lengths=lengths,max_steps=max_steps,values_list=values_list,
+            keys_cpu=keys.float().cpu(),hidden_cpu=hidden.float().cpu(),units_cpu=units.float().cpu(),
+            gru_weights=self._cpu_layout_gru_weights())
+
+    @torch.no_grad()
+    def decode_layout_cpu(self,specs,rngs,prepared,*,temperature=1.):
+        if temperature<0:raise ValueError('Sampling temperature must be nonnegative')
+        rows=prepared['rows'];lengths=prepared['lengths'];max_steps=prepared['max_steps']
+        b=len(rows);used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows]
+        if max_steps>0:
+            keys_cpu=prepared['keys_cpu'];hidden_cpu=prepared['hidden_cpu'];units_cpu=prepared['units_cpu']
+            w_ih,w_hh,b_ih,b_hh=prepared['gru_weights']
             scale=math.sqrt(self.layout_width);ar_cpu=torch.arange(b)
             lp_cpu=torch.zeros(b,dtype=torch.float32);ent_cpu=torch.zeros(b,dtype=torch.float32)
             for step in range(max_steps):
@@ -164,6 +168,31 @@ class TargetPolicy(CoopPolicy):
             lp_list=lp_cpu.tolist()
             ent_list=(ent_cpu/torch.tensor(lengths,dtype=torch.float32).clamp_min(1)).tolist()
         else:
+            lp_list=[0.]*b;ent_list=[0.]*b
+        records=[]
+        for i,r in enumerate(rows):
+            records.append(dict(source=torch.tensor([x['source'] for x in r],dtype=torch.long),
+                entity=torch.tensor([x['entity'] for x in r],dtype=torch.long),kind=torch.tensor([x['kind'] for x in r],dtype=torch.long),
+                choices=torch.tensor(choices[i],dtype=torch.long),masks=torch.stack(masks[i]) if masks[i] else torch.empty((0,145),dtype=torch.bool)))
+        return dict(plans=[decoded_plan(s,r,c) for s,r,c in zip(specs,rows,choices)],records=records,
+            log_prob=lp_list,value=prepared['values_list'],entropy=ent_list)
+
+    @torch.no_grad()
+    def act_layout(self,cat,cont,valid,specs,rngs,*,temperature=1.,device='cuda',bf16=False,encoded=None,decode_on_cpu=None):
+        if temperature<0:raise ValueError('Sampling temperature must be nonnegative')
+        with amp_autocast(device,bf16):
+            if encoded is None:
+                h=self.encode_tokens(cat.to(device),cont.to(device),valid.to(device))
+                values=self.predict_values(h[:,1]).clone()
+            else:h,values=encoded
+        use_cpu=(self.cpu_layout_decode if decode_on_cpu is None else bool(decode_on_cpu)) and h.device.type!='cpu'
+        if use_cpu:
+            return self.decode_layout_cpu(specs,rngs,self.prepare_layout_cpu(specs,encoded=(h,values),device=device,bf16=bf16),temperature=temperature)
+        rows=[expand_spec(s,self.catalog) for s in specs]
+        used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows]
+        lengths=[len(x) for x in rows];b=len(rows);max_steps=max(lengths,default=0)
+        with amp_autocast(device,bf16):
+            keys,hidden=self._layout_context(h)
             lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp)
             with amp_autocast(device,bf16):
                 for step in range(max_steps):
@@ -193,8 +222,8 @@ class TargetPolicy(CoopPolicy):
                         choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()))
                         if rows[i][step]['kind']==0:ops[i].append(choice)
                         if choice!=STASH:used[i].add(choice//4)
-            lp_list=lp.cpu().tolist();values_list=values.float().cpu().tolist()
-            ent_list=(entropy/torch.tensor(lengths,device=h.device).clamp_min(1)).cpu().tolist()
+        lp_list=lp.cpu().tolist();values_list=values.float().cpu().tolist()
+        ent_list=(entropy/torch.tensor(lengths,device=h.device).clamp_min(1)).cpu().tolist()
         records=[]
         for i,r in enumerate(rows):
             records.append(dict(source=torch.tensor([x['source'] for x in r],dtype=torch.long),

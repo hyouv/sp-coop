@@ -12,7 +12,7 @@
   },
   "workers": 60,
   "min_batch": 32,
-  "batch_ms": 4,
+  "batch_ms": 8,
   "episodes_per_update": 120,
   "updates": 25,
   "schedule_total_updates": 360,

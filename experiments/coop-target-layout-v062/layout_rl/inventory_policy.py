@@ -403,8 +403,6 @@ class StrongholdPolicyNet(nn.Module):
         cont_dev = cont_feats.to(device, non_blocking=True) if encoded is None else None
         valid_dev = valid_mask.to(device, non_blocking=True) if encoded is None else None
         ar = torch.arange(B, device=device)
-        u = sample_uniforms.to(device) if sample_uniforms is not None else None
-
         with amp_autocast(device, amp_bf16):
             accelerator = getattr(self, '_rollout_accelerator', None)
             if encoded is not None:
@@ -418,7 +416,8 @@ class StrongholdPolicyNet(nn.Module):
             g_val_all = h_all[:, VALUE_CLS_IDX]                         # [B, D]
             type_logits_all = self.type_head(g_pol_all)                 # [B, NUM_ACTION_TYPES]
 
-        # ---- Step 1: Action Type -------------------------------------------
+        # ---- Step 1: Action Type (sampled on CPU to avoid host-device sync) -
+        type_logits_cpu = type_logits_all.float().cpu()
         type_mask_cpu = torch.zeros((B, NUM_ACTION_TYPES), dtype=torch.bool)
         for i, spec in enumerate(mask_specs):
             if isinstance(spec, ActionMaskSpec):
@@ -427,14 +426,14 @@ class StrongholdPolicyNet(nn.Module):
             else:
                 type_mask_cpu[i] = spec.type_mask
 
-        a_type_dev, total_lp, total_ent = _sample_batch_masked(
-            type_logits_all,
-            type_mask_cpu.to(device, non_blocking=True),
+        a_type_cpu, lp_type_cpu, ent_type_cpu = _sample_batch_masked(
+            type_logits_cpu,
+            type_mask_cpu,
             deterministic=deterministic,
             temperature=temperature,
-            uniform=u[:, 0] if u is not None else None,
+            uniform=sample_uniforms[:, 0] if sample_uniforms is not None else None,
         )
-        a_type_list: list[int] = a_type_dev.cpu().tolist()
+        a_type_list: list[int] = a_type_cpu.tolist()
 
         # ---- Step 2: Source Entity Pointer or Band Choice ------------------
         src_mask_cpu = torch.zeros((B, N), dtype=torch.bool)
@@ -466,7 +465,13 @@ class StrongholdPolicyNet(nn.Module):
         opt_mask_cpu = torch.zeros((B, NUM_SUB_OPTS), dtype=torch.bool)
         has_opt_cpu = torch.zeros(B, dtype=torch.bool)
 
+        total_lp = lp_type_cpu
+        total_ent = ent_type_cpu
         if any_src or any_band:
+            a_type_dev = a_type_cpu.to(device, non_blocking=True)
+            total_lp = lp_type_cpu.to(device, non_blocking=True)
+            total_ent = ent_type_cpu.to(device, non_blocking=True)
+            u = sample_uniforms.to(device, non_blocking=True) if sample_uniforms is not None else None
             with amp_autocast(device, amp_bf16):
                 ctx1 = self.src_ctx_proj(torch.cat([g_pol_all, self.type_emb(a_type_dev)], dim=-1))
             src_choice_list: list[int] | None = None
@@ -592,7 +597,10 @@ class StrongholdPolicyNet(nn.Module):
                         if has_opt_cpu[i]:
                             a_opt_list[i] = opt_choice_list[i]
 
-        scalars = torch.stack([total_lp, total_ent, values_all], dim=0).cpu().tolist()
+        if total_lp.device == values_all.device:
+            scalars = torch.stack([total_lp, total_ent, values_all], dim=0).cpu().tolist()
+        else:
+            scalars = [total_lp.tolist(), total_ent.tolist(), values_all.float().cpu().tolist()]
         return {
             "a_type": a_type_list,
             "a_src": a_src_list,

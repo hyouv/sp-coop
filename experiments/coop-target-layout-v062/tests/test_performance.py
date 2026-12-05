@@ -334,7 +334,62 @@ class PerformanceChecks(unittest.TestCase):
             for k in ('log_prob','value','type_ent','src_ent','band_ent','tgt_ent','opt_ent'):
                 torch.testing.assert_close(out_nopreds[k],out_preds[k],rtol=0,atol=0)
 
+
+    @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
+    def test_act_batch_tensors_cpu_step1_matches_evaluate_batch(self):
+        from layout_rl.observation import encode_observation,pack_observations
+        f=legacy.LearningChecks();f.setUp();model=f.model.cuda().eval()
+        raw,dec=encode_observation(f.fixture['economy'],f.catalog,[0]*4,False)
+        pk=pack_observations([raw])
+        cat=pk[0].repeat(4,1,1);cont=pk[1].repeat(4,1,1);valid=pk[2].repeat(4,1)
+        specs=[dec.mask_spec]*4
+        u=torch.tensor([[0.1,0.2,0.3,0.4],[0.7,0.8,0.5,0.2],[0.3,0.6,0.9,0.1],[0.9,0.1,0.2,0.8]],dtype=torch.float32)
+        out_det=model.act_batch_tensors(cat,cont,valid,specs,deterministic=True,device='cuda',amp_bf16=False)
+        out_sto=model.act_batch_tensors(cat,cont,valid,specs,deterministic=False,temperature=1.0,device='cuda',amp_bf16=False,sample_uniforms=u)
+        self.assertEqual(len(set(out_det['a_type'])),1)
+        eval_batch=dict(
+            cat_ids=cat.long().cuda(),cont_feats=cont.cuda(),valid_mask=valid.cuda(),
+            type_mask=out_sto['type_mask'].cuda(),src_mask=out_sto['src_mask'].cuda(),has_src=out_sto['has_src'].cuda(),
+            band_mask=out_sto['band_mask'].cuda(),has_band=out_sto['has_band'].cuda(),
+            tgt_mask=out_sto['tgt_mask'].cuda(),has_tgt=out_sto['has_tgt'].cuda(),
+            opt_mask=out_sto['opt_mask'].cuda(),has_opt=out_sto['has_opt'].cuda(),
+            a_type=torch.tensor(out_sto['a_type'],device='cuda'),a_src=torch.tensor(out_sto['a_src'],device='cuda'),
+            a_tgt=torch.tensor(out_sto['a_tgt'],device='cuda'),a_opt=torch.tensor(out_sto['a_opt'],device='cuda'),
+        )
+        with torch.no_grad():ev=model.evaluate_batch(eval_batch)
+        for i in range(4):
+            self.assertAlmostEqual(out_sto['log_prob'][i],float(ev['log_prob'][i]),places=5)
+            self.assertAlmostEqual(out_sto['value'][i],float(ev['value'][i]),places=5)
+
+    @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
+    def test_async_layout_executor_matches_sync_predict(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import numpy as np
+        from layout_rl.gpu_pool import AsyncGPUPool
+        from layout_rl.observation import encode_observation
+        f=legacy.LearningChecks();f.setUp();model=f.model.cuda().eval()
+        observations=[]
+        for kind in ('economy','layout'):
+            frame=f.fixture[kind];raw,dec=encode_observation(frame,f.catalog,[0]*4,kind=='layout')
+            spec=frame['layout_spec'] if kind=='layout' else dec.mask_spec
+            observations.extend([({'kind':kind},spec,raw)]*2)
+        pool=AsyncGPUPool.__new__(AsyncGPUPool);pool.copy_stream=torch.cuda.Stream();pool.inference_stream=torch.cuda.Stream()
+        slots=[0,1,2,3]
+        b_sync=pool._prepare(slots,observations,{i:np.random.default_rng(100+i) for i in slots},'cuda')
+        pred_sync,_=pool._predict(model,b_sync,5,1.,True,'cuda')
+        b_async=pool._prepare(slots,observations,{i:np.random.default_rng(100+i) for i in slots},'cuda')
+        with ThreadPoolExecutor(max_workers=1) as lex:
+            pred_econ,layout_task,_=pool._predict(model,b_async,5,1.,True,'cuda',lex)
+            self.assertIsNotNone(layout_task)
+            fut,indices=layout_task;out_lay=fut.result()
+        for j,i in enumerate(indices):
+            pred_econ[i]=(('layout',5,out_lay['plans'][j]),dict(layout=out_lay['records'][j],a_type=-1),float(out_lay['log_prob'][j]),float(out_lay['value'][j]))
+        for i in slots:
+            self.assertEqual(pred_econ[i][0],pred_sync[i][0])
+            self.assertAlmostEqual(pred_econ[i][2],pred_sync[i][2],places=6)
+
 if __name__=='__main__':unittest.main()
+
 
 
 

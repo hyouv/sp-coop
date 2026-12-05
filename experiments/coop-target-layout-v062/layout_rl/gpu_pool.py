@@ -83,10 +83,10 @@ class AsyncGPUPool(LayoutPool):
         else:batch['device']=packed
         return batch
 
-    def _predict(self,model,batch,version,temperature,bf16,device):
+    def _predict(self,model,batch,version,temperature,bf16,device,layout_executor=None):
         from contextlib import nullcontext
         from stronghold_rl.model import amp_autocast
-        predicted={};start=time.perf_counter()
+        predicted={};layout_task=None;start=time.perf_counter()
         context=torch.cuda.stream(self.inference_stream) if device.startswith('cuda') else nullcontext()
         with context,torch.inference_mode():
             cat,cont,valid=batch['device']
@@ -114,17 +114,22 @@ class AsyncGPUPool(LayoutPool):
                             extra[key]=(pad_pointer_mask(m,own_tokens) if len(m)!=own_tokens else m).clone()
                         extra.update(zip(('a_type','a_src','a_tgt','a_opt'),action))
                         predicted[i]=( ('act',version,*action),extra,float(out['log_prob'][j]),float(out['value'][j]) )
+                elif layout_executor is not None and getattr(model,'cpu_layout_decode',True) and torch.device(device).type!='cpu':
+                    prepared_layout=model.prepare_layout_cpu(specs,encoded=encoded,device=device,bf16=bf16)
+                    layout_task=(layout_executor.submit(model.decode_layout_cpu,specs,branch['samplers'],prepared_layout,temperature=temperature),indices)
                 else:
                     out=model.act_layout(bc,None,None,specs,branch['samplers'],temperature=temperature,device=device,bf16=bf16,encoded=encoded)
                     for j,i in enumerate(indices):
                         predicted[i]=( ('layout',version,out['plans'][j]),dict(layout=out['records'][j],a_type=-1),float(out['log_prob'][j]),float(out['value'][j]) )
-        return predicted,time.perf_counter()-start
+        elapsed=time.perf_counter()-start
+        if layout_executor is not None:return predicted,layout_task,elapsed
+        return predicted,elapsed
 
     def collect(self,model,cases,*,version=0,temperature=.7,cap=80,training=False,bf16=False,device='cuda',result_callback=None,progress_callback=None,skip_failed_rooms=False,error_callback=None):
         if temperature<0 or (training and temperature!=1):raise ValueError('Invalid sampling temperature')
         if device.startswith('cuda') and self.copy_stream is None:
             self.copy_stream=torch.cuda.Stream(device=device);self.inference_stream=torch.cuda.Stream(device=device)
-        model.eval();queue=deque(cases);inflight=set();ready={};buffers={};samplers={};rounds={};pending=deque()
+        model.eval();queue=deque(cases);inflight=set();ready={};buffers={};samplers={};rounds={};pending=deque();pending_layouts=deque()
         results=[];episodes=[];failures=[];active_cases={};replacement_index=0;items=batches=0;gpu_seconds=0.;peak_ready=peak_pending=0
         observation_raw_bytes=observation_stored_bytes=0;arena=RolloutArena()
         start=last_report=last_event=time.monotonic();ready_since=None
@@ -132,23 +137,39 @@ class AsyncGPUPool(LayoutPool):
             if queue:
                 case=queue.popleft();active_cases[slot]=case;buffers[slot]=[];samplers[slot]=np.random.default_rng(int(case['seed'])^0x519A17)
                 self.conns[slot].send(('reset',case,version,cap));inflight.add(slot)
+        def record_item(slot,meta,raw,message,extra,old_lp,value):
+            nonlocal observation_raw_bytes,observation_stored_bytes
+            self.conns[slot].send(message);inflight.add(slot)
+            if training:
+                accrue(buffers[slot],meta['progress'],meta['timeouts'])
+                raw_observation=arena.append(*raw)
+                size=len(raw[0])*BYTES_PER_TOKEN
+                observation_raw_bytes+=size;observation_stored_bytes+=size
+                buffers[slot].append(dict(meta,raw_observation=raw_observation,
+                    old_log_prob=old_lp,value=value,reward=-.0002 if meta['phase']=='PREP' else 0.,done=False,round_end=False,discount=1.,**extra))
         for slot in range(min(self.workers,len(queue))):launch(slot)
-        with ThreadPoolExecutor(max_workers=1,thread_name_prefix='gpu-policy') as executor:
-            while inflight or ready or pending:
+        with ThreadPoolExecutor(max_workers=1,thread_name_prefix='gpu-policy') as executor,ThreadPoolExecutor(max_workers=1,thread_name_prefix='cpu-layout') as layout_executor:
+            while inflight or ready or pending or pending_layouts:
                 while pending and pending[0][0].done():
-                    future,batch=pending.popleft();predicted,seconds=future.result();gpu_seconds+=seconds
-                    batches+=1;items+=len(batch['slots']);cat,cont,valid=batch['packed']
-                    for i,(slot,(meta,spec,raw)) in enumerate(zip(batch['slots'],batch['observations'])):
-                        message,extra,old_lp,value=predicted[i];self.conns[slot].send(message);inflight.add(slot)
-                        if training:
-                            accrue(buffers[slot],meta['progress'],meta['timeouts'])
-                            raw_observation=arena.append(*raw)
-                            size=len(raw[0])*BYTES_PER_TOKEN
-                            observation_raw_bytes+=size;observation_stored_bytes+=size
-                            buffers[slot].append(dict(meta,raw_observation=raw_observation,
-                                old_log_prob=old_lp,value=value,reward=-.0002 if meta['phase']=='PREP' else 0.,done=False,round_end=False,discount=1.,**extra))
-                    del batch,predicted,future
-                timeout=.002 if pending or ready else .2
+                    future,batch=pending.popleft();res=future.result()
+                    if len(res)==3:predicted,layout_task,seconds=res
+                    else:predicted,seconds=res;layout_task=None
+                    gpu_seconds+=seconds;batches+=1
+                    for i,message_item in predicted.items():
+                        slot=batch['slots'][i];meta,spec,raw=batch['observations'][i]
+                        record_item(slot,meta,raw,*message_item);items+=1
+                    if layout_task is not None:
+                        fut,indices=layout_task
+                        layout_items=[(batch['slots'][i],batch['observations'][i]) for i in indices]
+                        pending_layouts.append((fut,layout_items))
+                    del batch,predicted,layout_task,future
+                while pending_layouts and pending_layouts[0][0].done():
+                    fut,layout_items=pending_layouts.popleft();out=fut.result();last_event=time.monotonic()
+                    for j,(slot,(meta,spec,raw)) in enumerate(layout_items):
+                        record_item(slot,meta,raw,('layout',version,out['plans'][j]),dict(layout=out['records'][j],a_type=-1),float(out['log_prob'][j]),float(out['value'][j]))
+                        items+=1
+                    del out,layout_items,fut
+                timeout=.002 if (pending or ready or pending_layouts) else .2
                 if inflight:readable=wait([self.conns[s] for s in inflight],timeout=timeout)
                 else:readable=[];time.sleep(.001)
                 for conn in readable:
@@ -189,7 +210,7 @@ class AsyncGPUPool(LayoutPool):
                 if dispatch:
                     slots=list(ready);observations=[ready.pop(s) for s in slots];ready_since=None
                     batch=self._prepare(slots,observations,samplers,device)
-                    pending.append((executor.submit(self._predict,model,batch,version,temperature,bf16,device),batch));peak_pending=max(peak_pending,len(pending))
+                    pending.append((executor.submit(self._predict,model,batch,version,temperature,bf16,device,layout_executor),batch));peak_pending=max(peak_pending,len(pending))
                 if now-last_event>180:raise TimeoutError('No simulation event for 180 seconds')
                 if now-last_report>=20:
                     if progress_callback:progress_callback(dict(event='rollout_progress',finished=len(results),planned=len(cases),actions=items,
