@@ -389,14 +389,14 @@ class PerformanceChecks(unittest.TestCase):
             self.assertAlmostEqual(pred_econ[i][2],pred_sync[i][2],places=6)
 
 
-    def test_perf_config_validates_with_tuned_double_buffer_params(self):
+    def test_perf_config_validates_with_large_batch_params(self):
         import json
         from pathlib import Path
         from layout_rl.experiment import validate_config
         cfg=json.loads((Path(__file__).resolve().parents[1]/'config'/'ppo-60workers-perf.json').read_text())
         validate_config(cfg)
-        self.assertEqual(cfg['min_batch'],24)
-        self.assertEqual(cfg['batch_ms'],2)
+        self.assertEqual(cfg['min_batch'],32)
+        self.assertEqual(cfg['batch_ms'],4)
         self.assertEqual(cfg['microbatch'],512)
 
     def test_async_gpu_pool_prequeues_second_batch_for_double_buffering(self):
@@ -407,7 +407,7 @@ class PerformanceChecks(unittest.TestCase):
         from layout_rl.gpu_pool import AsyncGPUPool
 
         pool=AsyncGPUPool.__new__(AsyncGPUPool)
-        pool.workers=5;pool.min_batch=4;pool.batch_ms=2
+        pool.workers=5;pool.min_batch=2;pool.batch_ms=4
         pool.copy_stream=None;pool.inference_stream=None
         pool.conns=[];threads=[]
         batch0_started=threading.Event()
