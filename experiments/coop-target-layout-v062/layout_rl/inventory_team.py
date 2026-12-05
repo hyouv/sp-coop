@@ -129,20 +129,29 @@ class CoopPolicy(StrongholdPolicyNet):
         visible[:4]=True;visible[5:63]=True;visible[87:]=True
         self.register_buffer('public_token_mask',visible,persistent=False)
         self._team_value=None
+        self._compiled_encoder=None
+        self._compile_config=None
 
-    def encode_tokens(self,cat_ids,cont_feats,valid_mask,*,compute_value=True):
-        if cat_ids.shape[1]%5 or cat_ids.shape[1]<605:raise ValueError('Expected five inventory view blocks')
+    def enable_compiled_encoder(self,enabled=True,*,mode='default',dynamic=True):
+        if not enabled or not torch.cuda.is_available():
+            self._compiled_encoder=None;self._compile_config=None;return
+        cfg_key=(mode,bool(dynamic))
+        if self._compiled_encoder is None or self._compile_config!=cfg_key:
+            self._compiled_encoder=torch.compile(self._encode_tokens_and_value,mode=mode,dynamic=bool(dynamic))
+            self._compile_config=cfg_key
+
+    def _encode_tokens_and_value(self,cat_ids,cont_feats,valid_mask,compute_value=True):
         n=cat_ids.shape[1]//5
         cat_ids=cat_ids.long();cont_feats=cont_feats.float()
-        h=super().encode_tokens(cat_ids[:,:n],cont_feats[:,:n],valid_mask[:,:n])
+        h=StrongholdPolicyNet.encode_tokens(self,cat_ids[:,:n],cont_feats[:,:n],valid_mask[:,:n])
         tc=cat_ids[:,n:].reshape(-1,4,n,12)
         tf=cont_feats[:,n:].reshape(-1,4,n,28)
         tv=valid_mask[:,n:].reshape(-1,4,n)
-        self._team_value=None
+        team_value=None
         if compute_value:
             cp,_=self.critic_encoder(tc,tf,tv)
-            self._team_value=self.critic_head(cp).squeeze(-1).float()
-        if self.variant=='own':return h
+            team_value=self.critic_head(cp).squeeze(-1).float()
+        if self.variant=='own':return h,team_value
         # Actor-only public projection: no private economy, shop offers, rewards,
         # choices or command counters. Critic branch above is entirely independent.
         ac=tc.clone();af=tf.clone();av=tv & torch.cat((self.public_token_mask,torch.ones(n-121,dtype=torch.bool,device=tv.device)))
@@ -158,7 +167,14 @@ class CoopPolicy(StrongholdPolicyNet):
         ctx=self.team_project(torch.cat((pooled,spatial),1))
         ctx_valid=torch.cat((torch.ones((len(tc),16),dtype=torch.bool,device=tc.device),spatial_valid),1)
         update,_=self.team_attention(self.team_norm(h),ctx,ctx,key_padding_mask=~ctx_valid,need_weights=False)
-        return h+self.team_out(update)
+        return h+self.team_out(update),team_value
+
+    def encode_tokens(self,cat_ids,cont_feats,valid_mask,*,compute_value=True):
+        if cat_ids.shape[1]%5 or cat_ids.shape[1]<605:raise ValueError('Expected five inventory view blocks')
+        fn=self._compiled_encoder if (self._compiled_encoder is not None and cat_ids.is_cuda) else self._encode_tokens_and_value
+        h,team_value=fn(cat_ids,cont_feats,valid_mask,compute_value)
+        self._team_value=team_value
+        return h
 
     def predict_values(self,g_val):
         if self._team_value is None:raise RuntimeError('Critic must be evaluated with current team state')

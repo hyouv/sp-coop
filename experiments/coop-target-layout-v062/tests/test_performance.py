@@ -198,7 +198,58 @@ class PerformanceChecks(unittest.TestCase):
         self.assertLess(kl,1e-3)
         self.assertLess(abs(loss1-loss0),5e-3)
 
+
+    @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
+    def test_compiled_encoder_preserves_state_dict_and_matches_eager(self):
+        from layout_rl.performance import configure_performance
+        f,_,_=repository.RepositoryLearningChecks().fixture()
+        model=f.model.cuda()
+        keys_before=list(model.state_dict().keys())
+        self.assertFalse(any('_orig_mod.' in k for k in keys_before))
+        c4=torch.randint(0,5,(4,605,12),dtype=torch.int16,device='cuda')
+        f4=torch.randn(4,605,28,device='cuda')
+        v4=torch.ones(4,605,dtype=torch.bool,device='cuda');v4[:,450:]=False
+
+        model.train()
+        configure_performance(model,{'performance':{'vectorized_embeddings':True,'compile_encoder':False}})
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            he=model.encode_tokens(c4,f4,v4,compute_value=True)
+            ve=model.predict_values(he[:,1]).clone()
+        (he.sum()+ve.sum()).backward()
+        ge=torch.cat([p.grad.detach().float().cpu().reshape(-1) for p in model.parameters() if p.requires_grad and p.grad is not None])
+
+        configure_performance(model,{'performance':{'vectorized_embeddings':True,'compile_encoder':True}})
+        self.assertEqual(list(model.state_dict().keys()),keys_before)
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            hc=model.encode_tokens(c4,f4,v4,compute_value=True)
+            vc=model.predict_values(hc[:,1]).clone()
+        (hc.sum()+vc.sum()).backward()
+        gc=torch.cat([p.grad.detach().float().cpu().reshape(-1) for p in model.parameters() if p.requires_grad and p.grad is not None])
+        cos=float(torch.nn.functional.cosine_similarity(ge.unsqueeze(0),gc.unsqueeze(0)))
+        self.assertGreater(cos,0.995)
+        self.assertLess(float((vc.float()-ve.float()).abs().max()),2e-2)
+
+        # Verify dynamic batch size B=8, compute_value=False, and overflow inventory n=122
+        c8=torch.randint(0,5,(8,605,12),dtype=torch.int16,device='cuda')
+        f8=torch.randn(8,605,28,device='cuda')
+        v8=torch.ones(8,605,dtype=torch.bool,device='cuda')
+        model.eval()
+        with torch.inference_mode(),torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            h_nv=model.encode_tokens(c8,f8,v8,compute_value=False)
+            self.assertIsNone(model._team_value)
+            self.assertEqual(h_nv.shape,(8,121,model.cfg.d_model))
+            c122=torch.randint(0,5,(4,5*122,12),dtype=torch.int16,device='cuda')
+            f122=torch.randn(4,5*122,28,device='cuda')
+            v122=torch.ones(4,5*122,dtype=torch.bool,device='cuda')
+            h122=model.encode_tokens(c122,f122,v122,compute_value=True)
+            v122_pred=model.predict_values(h122[:,1])
+            self.assertEqual(h122.shape,(4,122,model.cfg.d_model))
+            self.assertEqual(v122_pred.shape,(4,))
+
 if __name__=='__main__':unittest.main()
+
 
 
 
