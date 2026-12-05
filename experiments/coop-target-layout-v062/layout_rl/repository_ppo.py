@@ -193,7 +193,7 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
                         subdev=order_device[start+offset:start+offset+len(sub)]
                         batch=next(prefetch) if prefetch else prepare_batch([prepared[int(i)] for i in sub])
                         with amp_autocast(device,cfg['bf16']):
-                            out=evaluate_prepared(model,batch)
+                            out=evaluate_prepared(model,batch,move_entropy_weights=cfg.get('move_entropy_weights'))
                             loss,info=objective(out,subrows,adv_device[subdev],returns_device[subdev],cfg,
                                 refs_device[subdev] if refs_device is not None else None,n,nstrat,check_finite=False)
                         old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])

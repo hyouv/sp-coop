@@ -72,7 +72,7 @@ def make_optimizer(model,cfg):
     groups,parameters=parameter_groups(model,cfg['learning_rates'])
     return torch.optim.AdamW(parameters,weight_decay=cfg['weight_decay'],eps=cfg['optimizer_eps']),groups
 
-def evaluate_rows(model,rows,device):
+def evaluate_rows(model,rows,device,move_entropy_weights=None):
     outputs={}
     for kind in ('economy','layout'):
         indices=[i for i,r in enumerate(rows) if r['kind']==kind]
@@ -87,7 +87,8 @@ def evaluate_rows(model,rows,device):
             tensors.update({k:torch.stack([pad_pointer_mask(r[k],n) if k in ('src_mask','tgt_mask') else r[k] for r in selected]).to(device) for k in MASK_KEYS})
             tensors.update({k:torch.tensor([r[k] for r in selected],device=device) for k in ACTION_KEYS})
             out=model.evaluate_batch(tensors)
-            out['entropy']=out['type_ent']+out['band_ent']+.5*out['src_ent']+.15*out['tgt_ent']+.15*out['opt_ent']
+            from .bc_batches import weighted_economy_entropy
+            out['entropy']=weighted_economy_entropy(out,tensors['a_type'],move_entropy_weights)
         for j,i in enumerate(indices):outputs[i]={k:out[k][j] for k in ('log_prob','entropy','value')}
     return {k:torch.stack([outputs[i][k] for i in range(len(rows))]) for k in ('log_prob','entropy','value')}
 
@@ -124,7 +125,7 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
             old_value=torch.tensor([r['value'] for r in rows],device=device)
             optimizer.zero_grad(set_to_none=True)
             with amp_autocast(device,cfg['bf16']):
-                out=evaluate_rows(model,rows,device)
+                out=evaluate_rows(model,rows,device,move_entropy_weights=cfg.get('move_entropy_weights'))
                 loss,info=objective(out,old,old_value,adv[idx].to(device),returns[idx].to(device),cfg)
             if not torch.isfinite(loss):raise FloatingPointError('Nonfinite PPO loss')
             clipped=((out['log_prob'].detach()-old).exp().sub(1).abs()>cfg['clip_epsilon']).float()
@@ -190,7 +191,7 @@ def microbatched_update(model,optimizer,groups,episodes,cfg,device='cuda'):
                     old=torch.tensor([r['old_log_prob'] for r in subrows],device=device)
                     old_value=torch.tensor([r['value'] for r in subrows],device=device)
                     with amp_autocast(device,cfg['bf16']):
-                        out=evaluate_prepared(model,batch)
+                        out=evaluate_prepared(model,batch,move_entropy_weights=cfg.get('move_entropy_weights'))
                         loss,info=objective(out,old,old_value,adv[subidx].to(device),returns[subidx].to(device),cfg)
                     if not torch.isfinite(loss):raise FloatingPointError('Nonfinite PPO microbatch loss')
                     if not metrics:max_delta=max(max_delta,float((out['log_prob'].detach()-old).abs().max()))

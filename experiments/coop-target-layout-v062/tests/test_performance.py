@@ -562,6 +562,51 @@ class PerformanceChecks(unittest.TestCase):
             for t in threads:t.join(3);self.assertFalse(t.is_alive())
             for conn in pool.conns:conn.close()
 
+
+    def test_move_entropy_weights_only_scales_type_move_rows(self):
+        import json
+        from pathlib import Path
+        from stronghold_rl.codec import TYPE_EQUIP,TYPE_MOVE
+        from layout_rl.bc_batches import evaluate_prepared,prepare_batch
+        from layout_rl.experiment import validate_config
+
+        cfg=json.loads((Path(__file__).resolve().parents[1]/'config'/'ppo-60workers-perf.json').read_text())
+        validate_config(cfg)
+        self.assertEqual(cfg['move_entropy_weights'],{'src':0.1,'tgt':0.0,'opt':0.0})
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,move_entropy_weights={'src':-0.1,'tgt':0.0,'opt':0.0}))
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,move_entropy_weights={'bad_key':0.1}))
+
+        f=legacy.LearningChecks();f.setUp();rows,_=f.records()
+        econ_base=[r for r in rows if r['kind']=='economy'][0]
+        econ_rows=[dict(econ_base,returns=0.0),dict(econ_base,returns=0.0)]
+        econ_rows[0]['a_type']=TYPE_MOVE
+        econ_rows[1]['a_type']=TYPE_EQUIP
+        for r in econ_rows[:2]:
+            r['has_src']=torch.tensor(True);r['src_mask']=torch.zeros_like(r['src_mask']);r['src_mask'][:2]=True;r['a_src']=0
+            r['has_tgt']=torch.tensor(True);r['tgt_mask']=torch.zeros_like(r['tgt_mask']);r['tgt_mask'][:2]=True;r['a_tgt']=0
+            r['has_opt']=torch.tensor(True);r['opt_mask']=torch.zeros_like(r['opt_mask']);r['opt_mask'][:2]=True;r['a_opt']=0
+        batch=prepare_batch(econ_rows[:2])
+        model=f.model.cpu().eval()
+        with torch.no_grad():
+            default_out=evaluate_prepared(model,batch)
+            weighted_out=evaluate_prepared(model,batch,move_entropy_weights=cfg['move_entropy_weights'])
+            t=batch['branches'][0]['tensors']
+            h_all=model.encode_tokens(*batch['observations'])
+            val=model.predict_values(h_all[:,1])
+            raw_out=model.evaluate_batch(t,encoded=(h_all,val),compute_preds=False)
+
+        self.assertGreater(float(raw_out['src_ent'][0]),0.0)
+        self.assertGreater(float(raw_out['tgt_ent'][0]),0.0)
+        self.assertGreater(float(raw_out['opt_ent'][0]),0.0)
+        expected_move=raw_out['type_ent'][0]+raw_out['band_ent'][0]+0.1*raw_out['src_ent'][0]
+        torch.testing.assert_close(weighted_out['entropy'][0],expected_move,rtol=1e-6,atol=1e-6)
+        self.assertLess(float(weighted_out['entropy'][0]),float(default_out['entropy'][0]))
+        torch.testing.assert_close(weighted_out['entropy'][1],default_out['entropy'][1],rtol=0,atol=0)
+        torch.testing.assert_close(weighted_out['full_entropy'],default_out['full_entropy'],rtol=0,atol=0)
+        torch.testing.assert_close(weighted_out['log_prob'],default_out['log_prob'],rtol=0,atol=0)
+
 if __name__=='__main__':unittest.main()
 
 
