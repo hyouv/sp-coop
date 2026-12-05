@@ -116,5 +116,27 @@ class PerformanceChecks(unittest.TestCase):
         after=f.model._cpu_layout_gru_weights()
         torch.testing.assert_close(after[0],before[0]+0.25,rtol=1e-6,atol=1e-6)
 
+
+    def test_small_team_encoder_sum_reduction_matches_loop_in_fp32(self):
+        f,_,_=repository.RepositoryLearningChecks().fixture()
+        enc=f.model.team_encoder.cpu().train()
+        cat=torch.randint(0,5,(2,4,121,12),dtype=torch.long)
+        cat[:,:,:,2:8]=torch.randint(0,4,(2,4,121,6))
+        cont=torch.randn(2,4,121,28)
+        valid=torch.ones(2,4,121,dtype=torch.bool);valid[:,:,95:]=False
+        enc.vectorized_embeddings=False;enc.zero_grad(set_to_none=True)
+        p0,u0=enc(cat,cont,valid);(p0.sum()+u0.sum()).backward()
+        g0=[p.grad.detach().clone() for p in enc.parameters() if p.grad is not None]
+        enc.vectorized_embeddings=True;enc.zero_grad(set_to_none=True)
+        p1,u1=enc(cat,cont,valid);(p1.sum()+u1.sum()).backward()
+        g1=[p.grad.detach().clone() for p in enc.parameters() if p.grad is not None]
+        torch.testing.assert_close(p1,p0,rtol=1e-5,atol=1e-5)
+        torch.testing.assert_close(u1,u0,rtol=1e-5,atol=1e-5)
+        self.assertEqual(len(g0),len(g1))
+        for a,b in zip(g0,g1):torch.testing.assert_close(b,a,rtol=2e-4,atol=1e-4)
+        v0=torch.cat([g.reshape(-1) for g in g0]);v1=torch.cat([g.reshape(-1) for g in g1])
+        self.assertLess(float((v1-v0).norm()/v0.norm().clamp_min(1e-8)),1e-5)
+
 if __name__=='__main__':unittest.main()
+
 

@@ -99,9 +99,7 @@ class SmallTeamEncoder(nn.Module):
             y=nn.functional.embedding(cat+self.embedding_offsets,torch.cat([e.weight for e in self.emb]))
             present=torch.ones_like(cat,dtype=torch.bool)
             present[:,:,2:8]=cat[:,:,2:8]>0
-            # Preserve the original left-to-right FP32 addition order. A tree
-            # reduction changes BF16 downstream activations and PPO gradients.
-            for part in (y*present.unsqueeze(-1)).unbind(-2):x=x+part
+            x=x+(y*present.unsqueeze(-1)).sum(dim=-2)
         else:
             for i,emb in enumerate(self.emb):
                 y=emb(cat[:,:,i])
