@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Deterministic target realization, not a combat/placement evaluator.
+import { createHash } from 'node:crypto';
+import { actionsFor, pieceDir, tileKey, parseKey, inField } from './bindings.mjs';
+
+const order = (v) => Array.isArray(v) ? v.map(order) : v && typeof v === 'object'
+  ? Object.fromEntries(Object.keys(v).sort().map(k => [k, order(v[k])])) : v;
+const canonical = v => JSON.stringify(order(v));
+const hash = v => createHash('sha256').update(canonical(v)).digest('hex');
+const group = p => `${p.ownerUid}:${p.tokenId ?? p.id}`;
+const targetKey = p => tileKey(p.row, p.col);
+const sameLocation = (loc, t) => loc?.area === 'board' && loc.key === targetKey(t);
+const atTarget = (loc, t) => sameLocation(loc, t) && pieceDir(loc.piece) === t.dir;
+const directions = new Set(['RIGHT', 'UP', 'LEFT', 'DOWN']);
+
+function locations(ps) {
+  return [...ps.board].map(([key, piece]) => ({area:'board', key, piece}))
+    .concat(ps.hand.map((piece, idx) => ({area:'hand', idx, piece})),
+      ps.temp.map((piece, idx) => ({area:'temp', idx, piece}))).filter(x => x.piece);
+}
+
+function stock(ps) {
+  const counts = {};
+  for (const {piece:p} of locations(ps)) if (p.kind === 'token') counts[group(p)] = (counts[group(p)] || 0) + (p.count || 1);
+  return counts;
+}
+
+function inventory(ps) {
+  // Position/facing may change. Everything else on non-token instances must survive,
+  // including equipment UID/order, elite identity, progress and attached metadata.
+  return locations(ps).filter(x => x.piece.kind !== 'token').map(({piece:p}) => {
+    const {dir, ...identity} = p;
+    return identity;
+  }).sort((a,b) => a.uid-b.uid);
+}
+
+export function stateFingerprint(match, ps) {
+  return hash({round:match.round, phase:match.phase, playerId:ps.playerId,
+    stage:match.stageId, ready:ps.ready, deployCap:ps.deployCap,
+    board:[...ps.board].sort(([a],[b])=>a.localeCompare(b)), hand:ps.hand, temp:ps.temp,
+    map:[...ps.deployMap()].sort(([a],[b])=>a.localeCompare(b)),
+    loadout:ps.loadout, ops:ps.ops, standIns:ps.standIns, bandId:ps.bandId,
+    deployField:ps.deployField, commandMarks:ps.commandMarks});
+}
+
+export function makePlan(match, ps, operators, summons=[]) {
+  return {schema:'target-layout/1', playerId:ps.playerId, round:match.round,
+    basedOn:stateFingerprint(match, ps), operators:structuredClone(operators), summons:structuredClone(summons)};
+}
+
+export function currentTargets(ps) {
+  const operators=[], summons=[];
+  for (const [key,p] of ps.board) {
+    const [row,col]=parseKey(key), target={row,col,dir:pieceDir(p)};
+    if (p.kind==='chess') operators.push({uid:p.uid,...target});
+    else if (p.kind==='token') summons.push({ownerUid:p.ownerUid,tokenId:p.id,...target});
+  }
+  return {operators:operators.sort((a,b)=>a.uid-b.uid),summons};
+}
+
+export function validatePlan(match, ps, plan) {
+  if (plan?.schema!=='target-layout/1' || plan.playerId!==ps.playerId || plan.round!==match.round) return 'WRONG_PLAN_SCOPE';
+  if (match.phase!=='PREP' || !ps.alive || ps.ready) return 'NOT_EDITABLE_PREP';
+  if (plan.basedOn!==stateFingerprint(match,ps)) return 'STALE_PLAN';
+  if (!Array.isArray(plan.operators) || !Array.isArray(plan.summons)) return 'BAD_SCHEMA';
+  if (plan.operators.some(p=>!p || !Number.isSafeInteger(p.uid)) ||
+      plan.summons.some(p=>!p || !Number.isSafeInteger(p.ownerUid) || typeof p.tokenId!=='string')) return 'BAD_SCHEMA';
+  const onBoard=[...ps.board.values()].filter(p=>p.kind==='chess');
+  const ids=plan.operators.map(p=>p.uid);
+  if (new Set(ids).size!==ids.length || canonical([...ids].sort((a,b)=>a-b))!==canonical(onBoard.map(p=>p.uid).sort((a,b)=>a-b))) return 'ROSTER_CHANGED';
+  const occupied=new Set(), available=stock(ps), wanted={};
+  for (const t of [...plan.operators,...plan.summons]) {
+    if (!inField(t.row,t.col) || !directions.has(t.dir)) return 'BAD_COORDINATE_OR_DIRECTION';
+    const k=targetKey(t); if (occupied.has(k)) return 'DUPLICATE_TARGET'; occupied.add(k);
+  }
+  for (const t of plan.operators) {
+    const p=ps.find(t.uid)?.piece;
+    if (!p || !ps._legal(p,t.row,t.col)) return 'ILLEGAL_OPERATOR_TILE';
+  }
+  for (const t of plan.summons) {
+    const owner=plan.operators.find(p=>p.uid===t.ownerUid);
+    const instance=locations(ps).find(x=>x.piece.kind==='token' && group(x.piece)===group(t))?.piece;
+    if (!owner || !instance) return 'MISSING_SUMMON_OR_OWNER';
+    wanted[group(t)]=(wanted[group(t)]||0)+1;
+    if (wanted[group(t)]>(available[group(t)]||0)) return 'INSUFFICIENT_SUMMONS';
+    // Ask the original rule method using the owner's FINAL position and facing.
+    const ownerAfter={piece:ps.find(owner.uid).piece,key:targetKey(owner),dir:owner.dir};
+    if (!ps._legal(instance,t.row,t.col,ownerAfter)) return 'ILLEGAL_SUMMON_TARGET';
+  }
+  return null;
+}
+
+function moves(match,ps) {
+  const own=ps.privateView();
+  // The UI's visible temp row is not the entire engine inventory. Preserve all slots.
+  own.temp=ps.temp;
+  return actionsFor(match,ps,match.publicView(),own).filter(a=>a.t==='g.move');
+}
+
+function matchesAction(a,t) {
+  return a.to?.area==='board' && a.to.row===t.row && a.to.col===t.col && a.dir===t.dir;
+}
+
+function placedSummons(ps,targets) {
+  const locked=new Set(), missing=[];
+  for (const t of targets) {
+    const p=ps.board.get(targetKey(t));
+    if (p?.kind==='token' && group(p)===group(t) && pieceDir(p)===t.dir) locked.add(p.uid);
+    else missing.push(t);
+  }
+  return {locked,missing};
+}
+
+function nextMove(match,ps,plan,usedBuffers) {
+  const legal=moves(match,ps);
+  const incomplete=plan.operators.filter(t=>!atTarget(ps.find(t.uid),t));
+  if (incomplete.length) {
+    // Final destinations first. Swaps use the original engine and need no bench slot.
+    for (const t of incomplete) {
+      const a=legal.find(a=>a.uid===t.uid && matchesAction(a,t));
+      if (a) return {action:a,reason:'operator_target'};
+    }
+    // A summon can obstruct a tile/swap or make a full-hand reorientation impossible.
+    // Only engine-enumerated withdrawal/stack merges may clear it.
+    const changedOwners=new Set(incomplete.map(t=>t.uid));
+    const blockers=new Set(incomplete.map(t=>ps.board.get(targetKey(t))?.uid));
+    const tokens=[...ps.board.values()].filter(p=>p.kind==='token' && (changedOwners.has(p.ownerUid)||blockers.has(p.uid)));
+    for (const p of tokens) {
+      const a=legal.find(a=>a.uid===p.uid && a.to?.area==='hand');
+      if (a) return {action:a,reason:'clear_dependent_summon'};
+    }
+    // A bounded empty-board buffer breaks mixed-terrain permutation cycles.
+    // Never withdraw an operator just to create scratch space (summons may be deleted).
+    const candidates=[...tokens.map(p=>p.uid),...incomplete.map(t=>ps.board.get(targetKey(t))?.uid),...incomplete.map(t=>t.uid)];
+    for (const uid of [...new Set(candidates)]) {
+      const loc=ps.find(uid); if (loc?.area!=='board') continue;
+      const finished=plan.operators.find(t=>t.uid===uid && atTarget(loc,t)); if (finished) continue;
+      for (const a of legal) {
+        if (a.uid!==uid || a.to?.area!=='board' || a.dir!==pieceDir(loc.piece)) continue;
+        const key=tileKey(a.to.row,a.to.col), signature=`${uid}:${key}`;
+        if (ps.board.has(key) || usedBuffers.has(signature)) continue;
+        usedBuffers.add(signature);
+        return {action:a,reason:'empty_board_buffer'};
+      }
+    }
+    return null;
+  }
+  // All owners are fixed before any final summon placement. Token UIDs can merge or
+  // be recreated by stack splits, so re-bind (owner UID, token type) every step.
+  const {locked,missing}=placedSummons(ps,plan.summons);
+  for (const t of missing) {
+    for (const loc of locations(ps)) {
+      const p=loc.piece;
+      if (p.kind!=='token' || group(p)!==group(t) || locked.has(p.uid)) continue;
+      const a=legal.find(a=>a.uid===p.uid && matchesAction(a,t));
+      // Never displace a finalized operator or a finalized summon.
+      const occupant=ps.board.get(targetKey(t));
+      if (a && (!occupant || (occupant.kind==='token' && !locked.has(occupant.uid)))) return {action:a,reason:'summon_target'};
+    }
+  }
+  // Remove surplus deployed summons only by legal return-to-hand/stack moves.
+  for (const p of ps.board.values()) if (p.kind==='token' && !locked.has(p.uid)) {
+    const a=legal.find(a=>a.uid===p.uid && a.to?.area==='hand');
+    if (a) return {action:a,reason:'summon_return'};
+  }
+  return null;
+}
+
+function complete(ps,plan) {
+  if (plan.operators.some(t=>!atTarget(ps.find(t.uid),t))) return false;
+  const {locked,missing}=placedSummons(ps,plan.summons);
+  return !missing.length && [...ps.board.values()].every(p=>p.kind==='chess'||locked.has(p.uid));
+}
+
+export function executeLayout(match, ps, input, {maxSteps=128}={}) {
+  const plan=structuredClone(input), trace=[];
+  if (!Number.isInteger(maxSteps)||maxSteps<1||maxSteps>512) throw new RangeError('maxSteps must be 1..512');
+  const finish=(status,reason)=>({status,reason,steps:trace.length,trace,finalFingerprint:stateFingerprint(match,ps),actual:currentTargets(ps)});
+  const invalid=validatePlan(match,ps,plan);
+  if (invalid) return finish('invalid',invalid);
+  const identities=canonical(inventory(ps)), quantities=canonical(stock(ps));
+  const seen=new Set(), buffers=new Set();
+  for (let step=0;step<=maxSteps;step++) {
+    if (match.round!==plan.round||match.phase!=='PREP'||!ps.alive||ps.ready) return finish('stale','PREP_CHANGED');
+    if (canonical(inventory(ps))!==identities || canonical(stock(ps))!==quantities) return finish('stale','INVENTORY_OR_IDENTITY_CHANGED');
+    if (complete(ps,plan)) return finish('complete',null);
+    if (step===maxSteps) return finish('blocked','STEP_BUDGET');
+    const state=stateFingerprint(match,ps);
+    if (seen.has(state)) return finish('blocked','REPEATED_STATE'); seen.add(state);
+    const choice=nextMove(match,ps,plan,buffers);
+    if (!choice) return finish('blocked','NO_SAFE_MOVE');
+    // The sole mutation boundary. No direct board writes, rule simulation or READY.
+    const result=match.handle(ps.playerId,choice.action);
+    trace.push({step,reason:choice.reason,action:structuredClone(choice.action),result:structuredClone(result)});
+    if (!result?.ok) return finish('rejected',result?.error||result?.code||'ENGINE_REJECTED');
+  }
+}

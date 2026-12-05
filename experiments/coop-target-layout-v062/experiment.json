@@ -1,0 +1,44 @@
+{
+  "schema": "coop-target-layout-experiment/1",
+  "name": "coop-target-layout-v062",
+  "status": "bot600_full_inventory_collecting",
+  "training_enabled": true,
+  "source_project": "../../migration-20261203-coop_local-v0.6.1/stronghold-training/strong-v061-coop",
+  "python": "../../.envs/strong-v061/python.exe",
+  "engine_revision": "55f528e9fc4872388360ee85e13eca8594856204",
+  "network_contract": "network chooses full target; deterministic executor realizes target",
+  "roster_contract": "fixed currently deployed operator UIDs; deployment/withdrawal belongs to prior economy phase",
+  "executor": {
+    "schema": "target-layout/1",
+    "max_steps": 128,
+    "automatic_ready": false,
+    "operator_withdrawal_as_buffer": false,
+    "uses_original_match": true,
+    "complete_path_search": false
+  },
+  "implementation": {
+    "executor": true,
+    "original_engine_boundary_tests": true,
+    "target_network_head": true,
+    "collector_stage_switch": true,
+    "ppo_macro_action": true,
+    "new_training_started": true
+  },
+  "initialization": {
+    "decision": "random_all_then_bot600_bc",
+    "single_player_prior": "hypothesis requiring controlled validation",
+    "fresh_optimizer_required": true,
+    "reuse_old_run": false,
+    "seed": 20261203,
+    "prepared_checkpoint": "initial/random-full-inventory.pt",
+    "optimizer_steps": 0
+  },
+  "old_best_checkpoint": "../../migration-20261203-coop_local-v0.6.1/stronghold-training/strong-v061-coop/runs/babel_actor_unfreeze_from_best4_20261203/best.pt",
+  "old_best_sha256": "66efc910bb8ca88cc05d0aabd6383d40418defd824274a7d455d55f77162d780",
+  "output_directory": "runs",
+  "training_config": "config/bot600-ppo.json",
+  "entrypoint": "layout_rl.experiment",
+  "readiness_report": "reports/final-readiness/training-readiness.json",
+  "current_dataset": "datasets/bot600_full_inventory_20261203",
+  "observation": "five variable-length full engine inventory views"
+}

@@ -1,0 +1,252 @@
+"""NORMAL PPO recipe ported from strong-latest 4058f8f5.
+
+Keep the cooperative observation/action space. Logical minibatches, including
+the rare strategic-entropy mean, are independent of microbatch boundaries.
+"""
+import math
+import numpy as np
+import torch
+from torch.nn import functional as F
+from . import runtime
+from stronghold_rl.rollout import STRATEGIC_ACTION_TYPES
+
+RECIPE='repository-normal-v1'
+OPENING=(14,16,17)
+_COPY_STREAMS={}
+
+
+def schedule(cfg,number):
+    warmup=cfg['critic_warmup_updates'];step=max(0,number-warmup-1)
+    span=cfg['schedule_total_updates']-warmup
+    progress=min(1.,step/max(1,span-1))
+    actor=cfg['actor_lr_end']+.5*(cfg['learning_rates']['actor']-cfg['actor_lr_end'])*(1+math.cos(math.pi*progress))
+    critic_only=number<=warmup
+    critic=cfg['critic_warmup_lr'] if critic_only else min(cfg['critic_warmup_lr'],max(cfg['critic_lr_min'],actor*cfg['critic_lr_mult']))
+    return dict(critic_only=critic_only,stage='critic' if critic_only else 'full',
+        learning_rates=dict(actor=actor,adapter=actor,layout=actor,critic=critic),
+        entropy_coefficient=cfg['entropy_coefficient']+(cfg['entropy_coefficient_end']-cfg['entropy_coefficient'])*progress,
+        strategic_entropy_coefficient=cfg['strategic_entropy_coefficient']+(cfg['strategic_entropy_coefficient_end']-cfg['strategic_entropy_coefficient'])*progress,
+        reference_coefficient=cfg['reference_coefficient']*(1-min(1.,step/cfg['reference_anneal_updates'])),
+        schedule_progress=progress)
+
+
+def configure_update(model,optimizer,cfg,number):
+    current=schedule(cfg,number)
+    model.configure_trainable(current['stage'])
+    # Upstream uses a separate fresh full optimizer after the value-only phase.
+    # Only critic state exists before this boundary; reset it once, including on resume.
+    if number==cfg['critic_warmup_updates']+1 and cfg['critic_warmup_updates']:
+        optimizer.state.clear()
+    for group in optimizer.param_groups:group['lr']=current['learning_rates'][group['name']]
+    return dict(cfg,**current)
+
+
+def strategic(row):
+    return row['kind']=='economy' and (row.get('phase','PREP')!='PREP' or row['a_type'] in STRATEGIC_ACTION_TYPES)
+
+
+def advantages(episodes,cfg):
+    flat=[];advs=[];returns=[]
+    for ep in episodes:
+        if not ep or not ep[-1]['done']:raise ValueError('Only complete room trajectories are accepted')
+        if any(t['done'] for t in ep[:-1]):raise ValueError('Terminal transition inside a room')
+        ea=[0.]*len(ep);er=[0.]*len(ep)
+        if cfg.get('credit_assignment')=='seat_shared_room_reward_v1':
+            from .seat_credit import project_episode
+            groups,intervals=project_episode(ep);sequences=groups.values()
+        else:
+            sequences=[range(len(ep))];intervals={i:dict(t,discount=cfg['reward']['round_discount'] if t['round_end'] else 1.) for i,t in enumerate(ep)}
+        for indices in sequences:
+            gae=mc=next_value=0.
+            for i in reversed(indices):
+                t=ep[i];interval=intervals[i];cont=0. if interval['done'] else 1.
+                gamma=interval['discount']
+                lam=cfg['reward']['round_gae_lambda'] if interval['round_end'] else cfg['gae_lambda_intra']
+                delta=interval['reward']+gamma*next_value*cont-float(t['value'])
+                gae=delta+gamma*lam*cont*gae;mc=interval['reward']+gamma*cont*mc
+                ea[i]=mc-float(t['value']) if t['a_type'] in OPENING else gae
+                er[i]=ea[i]+float(t['value']);next_value=float(t['value'])
+        flat.extend(ep);advs.extend(ea);returns.extend(er)
+    if not flat:raise ValueError('No complete trajectories')
+    adv=torch.tensor(advs,dtype=torch.float32)
+    if len(adv)>1:
+        opening=torch.tensor([r['a_type'] in OPENING for r in flat])
+        masks=(opening,~opening) if opening.sum()>=2 and (~opening).sum()>=2 else (torch.ones(len(flat),dtype=torch.bool),)
+        for mask in masks:
+            group=adv[mask];std=group.std();adv[mask]=(group-group.mean())/(std+1e-8) if std>1e-6 else group-group.mean()
+    return flat,adv,torch.tensor(returns,dtype=torch.float32)
+
+
+def reweight_rooms(episodes,results,cfg):
+    """Apply the repository reward constants to complete four-seat trajectories.
+
+    Team LP penalty uses the mean of four per-seat losses / initial LP. It has
+    the solo reward scale, rather than multiplying it by the number of players.
+    Counters include forced actions between model decisions and terminal events.
+    """
+    if len(episodes)!=len(results):raise ValueError('Room/result pairing mismatch')
+    rw=cfg['reward']
+    divisor=cfg.get('local_penalty_divisor',1)
+    for ep,result in zip(episodes,results):
+        if not ep or not ep[-1]['done']:raise ValueError('Incomplete room')
+        for i,tr in enumerate(ep):
+            final=i==len(ep)-1
+            nxt=result if final else ep[i+1]
+            progress=min(14,result['rounds_passed']) if final else nxt['progress']
+            delta=max(0,progress-tr['progress'])
+            components=dict(prep=(rw['prep_decision'] if tr['phase']=='PREP' else 0.)/divisor,
+                progress=rw['round_progress']*delta,
+                forced=rw['forced_prep']*max(0,nxt['timeouts']-tr['timeouts'])/divisor,
+                repeat=rw['repeat_state']*max(0,nxt['repeat_states']-tr['repeat_states'])/divisor,
+                lp=rw['lp_loss_fraction']*max(0,nxt['team_lp_loss_fraction']-tr['team_lp_loss_fraction']),
+                terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
+                hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
+            tr.update(reward=sum(components.values()),reward_components=components,round_end=delta>0,
+                discount=rw['round_discount']**delta if cfg.get('credit_assignment') else rw['round_discount'] if delta else 1.)
+
+
+@torch.no_grad()
+def reference_log_probs(reference,flat,cfg,device):
+    from contextlib import nullcontext
+    from .bc_batches import prepare_batch,evaluate_prepared,CudaBatchPrefetch
+    from stronghold_rl.model import amp_autocast
+    if reference is None:raise ValueError('Frozen BC reference is required')
+    reference.eval();values=[]
+    prepared=[dict(r,returns=0.) for r in flat]
+    prefetch=CudaBatchPrefetch(prepared,torch.arange(len(flat)),cfg['microbatch'],device) if str(device).startswith('cuda') else None
+    with prefetch if prefetch else nullcontext():
+        for start in range(0,len(flat),cfg['microbatch']):
+            batch=next(prefetch) if prefetch else prepare_batch(prepared[start:start+cfg['microbatch']])
+            with amp_autocast(device,cfg['bf16']):out=evaluate_prepared(reference,batch,compute_value=False)
+            values.append(out['log_prob'].detach().float())
+    values=torch.cat(values).cpu()
+    if not torch.isfinite(values).all():raise FloatingPointError('Nonfinite reference probability')
+    return values
+
+
+def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,check_finite=True):
+    device=out['log_prob'].device
+    old=torch.tensor([float(r['old_log_prob']) for r in rows],device=device)
+    raw=out['log_prob']-old
+    if check_finite and not torch.isfinite(raw).all():raise FloatingPointError('Nonfinite PPO ratio')
+    logratio=raw.clamp(-20.,20.);ratio=logratio.exp();eps=cfg['clip_epsilon']
+    kl=.5*logratio.square();clipped=(ratio.sub(1).abs()>eps).float()
+    value=F.mse_loss(out['value'],returns)
+    mask=torch.tensor([strategic(r) for r in rows],device=device)
+    entropy=torch.where(mask,out['full_entropy']*cfg['strategic_entropy_multiplier'],out['entropy']).mean()
+    # Convert the logical-batch conditional mean to a microbatch contribution.
+    bonus=out['full_entropy'][mask].sum()/max(1,strategic_count)*logical_size/len(rows)
+    policy=-torch.minimum(ratio*adv,ratio.clamp(1-eps,1+eps)*adv).mean()
+    anchor=.5*(out['log_prob']-ref).square().mean() if ref is not None else value.new_zeros(())
+    if cfg.get('critic_only'):
+        loss=value;policy=policy.detach()*0;anchor=anchor.detach()*0;kl=kl.detach()*0;clipped=clipped*0
+    else:
+        if cfg['reference_coefficient']>0 and ref is None:raise ValueError('Missing frozen reference probabilities')
+        loss=policy+cfg['value_coefficient']*value-cfg['entropy_coefficient']*entropy-cfg['strategic_entropy_coefficient']*bonus+cfg['reference_coefficient']*anchor
+    return loss,dict(policy=policy,value=value,entropy=entropy,strategic_entropy=bonus,reference_penalty=anchor,kl=kl,clip_fraction=clipped)
+
+
+def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
+    from .bc_batches import prepare_batch,evaluate_prepared,CudaBatchPrefetch
+    from stronghold_rl.model import amp_autocast
+    flat,adv,returns=advantages(episodes,cfg)
+    # Unbounded inventories must never be truncated to fit the selected batch.
+    # Lower only the accumulation chunk when a rollout contains longer views.
+    reference_tokens=cfg.get('performance',{}).get('reference_tokens_per_view')
+    if reference_tokens:
+        def view_tokens(row):
+            if 'raw_observation' in row:return len(row['raw_observation'][0])//5
+            if 'packed_observation' in row:return row['packed_observation'][0]//5
+            return len(row['cat_ids'])//5
+        longest=max(view_tokens(r) for r in flat);micro=cfg['microbatch']
+        budget=micro*reference_tokens**2
+        while micro>1 and micro*longest**2>budget:micro//=2
+        cfg=dict(cfg,microbatch=micro)
+    refs=reference_log_probs(reference,flat,cfg,device) if not cfg.get('critic_only') and cfg['reference_coefficient']>0 else None
+    prepared=[dict(r,returns=float(returns[i])) for i,r in enumerate(flat)]
+    model.train();metrics=[];epoch_stats=[]
+    stream=None
+    if str(device).startswith('cuda'):
+        if device not in _COPY_STREAMS:_COPY_STREAMS[device]=torch.cuda.Stream(device=device)
+        stream=_COPY_STREAMS[device]
+    from contextlib import nullcontext
+    metric_keys=('loss','policy','value','entropy','strategic_entropy','reference_penalty','kl','clip_fraction')
+    group_names=list(groups)
+    adv_device=adv.to(device);returns_device=returns.to(device)
+    refs_device=refs.to(device) if refs is not None else None
+    for epoch in range(cfg['epochs']):
+        order=torch.randperm(len(flat));order_device=order.to(device)
+        epoch_metrics=[];branch_sums={};branch_clips={};branch_counts={}
+        # Logical minibatches are divisible by microbatch, so continuous prefetch
+        # preserves their boundaries, including the final short logical batch.
+        prefetch=CudaBatchPrefetch(prepared,order,cfg['microbatch'],device,stream) if stream else None
+        with prefetch if prefetch else nullcontext():
+            for start in range(0,len(flat),cfg['minibatch']):
+                idx=order[start:start+cfg['minibatch']];n=len(idx);rows=[flat[int(i)] for i in idx]
+                nstrat=sum(strategic(r) for r in rows)
+                sums=torch.zeros(len(metric_keys),dtype=torch.float64,device=device)
+                finite=torch.ones((),dtype=torch.bool,device=device)
+                optimizer.zero_grad(set_to_none=True)
+                try:
+                    for offset in range(0,n,cfg['microbatch']):
+                        sub=idx[offset:offset+cfg['microbatch']];subrows=[flat[int(i)] for i in sub]
+                        subdev=order_device[start+offset:start+offset+len(sub)]
+                        batch=next(prefetch) if prefetch else prepare_batch([prepared[int(i)] for i in sub])
+                        with amp_autocast(device,cfg['bf16']):
+                            out=evaluate_prepared(model,batch)
+                            loss,info=objective(out,subrows,adv_device[subdev],returns_device[subdev],cfg,
+                                refs_device[subdev] if refs_device is not None else None,n,nstrat,check_finite=False)
+                        old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
+                        finite=finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
+                        weight=len(sub)/n;(loss*weight).backward()
+                        for kind in ('economy','layout'):
+                            flags=[r['kind']==kind for r in subrows];count=sum(flags)
+                            if count:
+                                mask=torch.tensor(flags,device=device)
+                                branch_sums[kind]=branch_sums.get(kind,0.)+info['kl'][mask].detach().sum().double()
+                                branch_clips[kind]=branch_clips.get(kind,0.)+info['clip_fraction'][mask].detach().sum().double()
+                                branch_counts[kind]=branch_counts.get(kind,0)+count
+                        items=dict(loss=loss,**info)
+                        sums+=torch.stack([items[k].detach().mean() for k in metric_keys]).double()*weight
+                        del loss,out,info,batch
+                    norms=[]
+                    for name in group_names:
+                        grads=[p.grad.detach().norm() for p in groups[name] if p.grad is not None]
+                        norms.append(torch.linalg.vector_norm(torch.stack(grads)) if grads else sums.new_zeros(()).float())
+                    total=torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],cfg['max_grad_norm'],error_if_nonfinite=False)
+                    # One host synchronization per optimizer step. Validate losses,
+                    # ratios and gradient norms before parameters can be changed.
+                    values=torch.cat((sums,torch.stack([total,*norms]).double(),finite.double()[None])).cpu().tolist()
+                    if values[-1]!=1. or not all(math.isfinite(v) for v in values):
+                        raise FloatingPointError('Nonfinite repository PPO loss, ratio or gradient')
+                    optimizer.step()
+                except BaseException:
+                    optimizer.zero_grad(set_to_none=True);raise
+                record=dict(zip(metric_keys,values[:len(metric_keys)]))
+                record.update(zip(['grad_total']+['grad_'+k for k in group_names],values[len(metric_keys):-1]))
+                metrics.append(record);epoch_metrics.append(record)
+        avg_kl=float(np.mean([x['kl'] for x in epoch_metrics]))
+        exceeded=not cfg.get('critic_only') and avg_kl>cfg['target_kl']
+        kinds=list(branch_counts)
+        branch_values=torch.stack([v for k in kinds for v in (branch_sums[k],branch_clips[k])]).cpu().tolist()
+        epoch_stats.append(dict(epoch=epoch+1,samples=len(flat),minibatches=len(epoch_metrics),kl=avg_kl,
+            branch_kl={k:branch_values[2*i]/branch_counts[k] for i,k in enumerate(kinds)},branch_counts=branch_counts,
+            branch_clip_fraction={k:branch_values[2*i+1]/branch_counts[k] for i,k in enumerate(kinds)},threshold_exceeded=exceeded,
+            stop_before_next_epoch=exceeded and epoch+1<cfg['epochs']))
+        if exceeded:break
+    optimizer.zero_grad(set_to_none=True)
+    summary={k:float(np.mean([m[k] for m in metrics])) for k in metrics[0]}
+    variance=returns.var(unbiased=False);oldvalues=torch.tensor([float(r['value']) for r in flat])
+    summary.update(stage='critic' if cfg.get('critic_only') else 'full',ppo_recipe=RECIPE,
+        credit_assignment=cfg.get('credit_assignment','room'),critic_prediction_mean=float(oldvalues.mean()),
+        critic_target_mean=float(returns.mean()),critic_target_std=float(returns.std(unbiased=False)),
+        critic_mse_before=float((returns-oldvalues).square().mean()),
+        effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups},
+        effective_entropy_coefficient=cfg['entropy_coefficient'],effective_strategic_entropy_coefficient=cfg['strategic_entropy_coefficient'],
+        effective_reference_coefficient=0. if cfg.get('critic_only') else cfg['reference_coefficient'],
+        transitions=len(flat),economy_actions=sum(r['kind']=='economy' for r in flat),layout_actions=sum(r['kind']=='layout' for r in flat),
+        optimizer_steps=len(metrics),logical_minibatch=cfg['minibatch'],microbatch=cfg['microbatch'],
+        epochs_completed=len(epoch_stats),epochs_planned=cfg['epochs'],samples_processed=len(flat)*len(epoch_stats),data_passes=len(epoch_stats),
+        epoch_statistics=epoch_stats,early_stop=epoch_stats[-1]['stop_before_next_epoch'],target_kl=cfg['target_kl'],kl_stop_mode='epoch',
+        explained_variance=float(1-(returns-oldvalues).var(unbiased=False)/variance) if variance>1e-8 else None)
+    return summary

@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { LayoutSession } from '../src/layout_session.mjs';
+import { parseKey } from '../src/bindings.mjs';
+import { currentTargets } from '../src/executor.mjs';
+
+test('economy masks in-board moves and FINISH creates a target decision before READY',t=>{
+  const s=new LayoutSession({headless:false});t.after(()=>s.dispose());
+  let f=s.reset(81000001,'mode_multi_hard',0,true);
+  for(let i=0;f.phase!=='PREP'&&i<80;i++)f=s.step({decision_id:f.decision_id,policy_version:0,action_key:0});
+  const p=s.match.order[f.seat],piece=p.newPiece('chess','chess_char_1_19_a');p.stow(piece);
+  const [row,col]=[...p.deployMap().keys()].map(parseKey).find(([r,c])=>p._legal(piece,r,c));
+  assert.equal(s.match.handle(p.playerId,{t:'g.move',uid:piece.uid,to:{area:'board',row,col},dir:'RIGHT'}).ok,true);
+  f=s._next();
+  assert.ok(!s.frame.actions.some(a=>a.t==='g.move'&&p.find(a.uid)?.area==='board'&&a.to.area==='board'));
+  const idx=s.frame.actions.findIndex(a=>a.t==='g.ready');assert.ok(idx>=0);
+  const macro=s.step({decision_id:f.decision_id,policy_version:0,action_key:idx});
+  assert.ok(macro.layout_spec);assert.equal(p.ready,false);
+  const target=currentTargets(p);
+  const after=s.layout({decision_id:macro.decision_id,policy_version:0,...target});
+  assert.equal(after.layout_execution.status,'complete');assert.equal(p.ready,true);
+  assert.equal(s.collected,0);
+});
+
+test('two blocked targets are recorded; fallback retains actual board and is never a successful target',t=>{
+  const s=new LayoutSession({headless:false});t.after(()=>s.dispose());
+  let f=s.reset(81000001,'mode_multi_hard',0,true);
+  for(let i=0;f.phase!=='PREP'&&i<80;i++)f=s.step({decision_id:f.decision_id,policy_version:0,action_key:0});
+  const p=s.match.order[f.seat],owner=p.newPiece('chess','chess_char_4_22_a');p.stow(owner);
+  const place=(piece)=>{
+    const [row,col]=[...p.deployMap().keys()].map(parseKey).find(([r,c])=>!p.board.has(`${r},${c}`)&&p._legal(piece,r,c));
+    assert.equal(s.match.handle(p.playerId,{t:'g.move',uid:piece.uid,to:{area:'board',row,col},dir:'RIGHT'}).ok,true);
+  };
+  place(owner);
+  for(let i=0;i<12;i++) {
+    const token=[...p.hand,...p.temp].find(x=>x?.kind==='token'&&x.ownerUid===owner.uid);
+    if(!token)break;place(token);
+  }
+  const summonCount=currentTargets(p).summons.length;assert.ok(summonCount>0);
+  for(let i=0;p.hand.some(x=>!x)&&i<20;i++)assert.ok(p.stow(p.newPiece('chess','chess_char_1_19_a')));
+  assert.ok(p.hand.every(Boolean));f=s._next();
+  const finish=()=>{
+    const idx=s.frame.actions.findIndex(a=>a.t==='g.ready');assert.ok(idx>=0);
+    return s.step({decision_id:s.frame.decision_id,policy_version:0,action_key:idx});
+  };
+  for(let i=0;i<2;i++) {
+    const macro=finish();const target=currentTargets(p);
+    f=s.layout({decision_id:macro.decision_id,policy_version:0,operators:target.operators,summons:[]});
+    assert.equal(f.layout_execution.status,'blocked');assert.equal(p.ready,false);
+  }
+  f=finish();assert.equal(f.layout_execution.status,'fallback');assert.equal(p.ready,true);
+  assert.equal(s.layoutStats.blocked,2);assert.equal(s.layoutStats.complete,0);assert.equal(s.layoutStats.fallbacks,1);
+  assert.equal(currentTargets(p).summons.length,summonCount);assert.equal(s.collected,0);
+});

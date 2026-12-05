@@ -1,0 +1,118 @@
+"""Bounded preflight/early-update diagnostics; never chooses game actions."""
+from collections import Counter
+from itertools import combinations
+import hashlib
+import json
+import psutil
+import socket
+import torch
+from .runtime import ROOT
+
+
+class CooperationTracker:
+    def __init__(self):
+        self.bands=[None]*4;self.buys=[Counter() for _ in range(4)];self.prep_decisions=0
+
+    def observe(self,frame):
+        for player in frame['pub']['players']:
+            if player.get('bandId'):self.bands[int(player['seat'])]=player['bandId']
+
+    def purchase(self,frame,action):
+        if not isinstance(action,int):return None
+        actions=frame.get('actions') or []
+        if not 0<=action<len(actions):return None
+        selected=actions[action]
+        if selected.get('t')!='g.buy':return None
+        slots=(frame['own'].get('shop') or {}).get('slots') or []
+        slot=selected.get('slot')
+        if not isinstance(slot,int) or not 0<=slot<len(slots) or not slots[slot]:return None
+        return slots[slot].get('id')
+
+    def fields(self):
+        overlap=[]
+        for a,b in combinations(range(4),2):
+            left,right=set(self.buys[a]),set(self.buys[b]);union=left|right
+            overlap.append(dict(seats=[a,b],shared_ids=sorted(left&right),jaccard=len(left&right)/len(union) if union else None))
+        return dict(bands_by_seat=self.bands,purchased_ids_by_seat=[dict(c) for c in self.buys],purchase_overlap=overlap,
+            prep_decisions=self.prep_decisions)
+
+
+def result_diagnostics(results,cfg):
+    from .inventory_codec import ACTION_TYPES
+    rw=cfg['reward'];divisor=cfg.get('local_penalty_divisor',1);components=Counter();bands=Counter();combos=Counter();actions=Counter();overlaps=[]
+    for result in results:
+        components.update(dict(prep=rw['prep_decision']*result.get('prep_decisions',0)/divisor,
+            forced=rw['forced_prep']*result.get('timeouts',0)/divisor,
+            repeat=rw['repeat_state']*result.get('repeat_states',0)/divisor,
+            progress=rw['round_progress']*min(14,result.get('rounds_passed',0)),
+            lp=rw['lp_loss_fraction']*result.get('team_lp_loss_fraction',0),
+            terminal=rw['victory'] if result['victory'] else rw['failure'],hidden=rw['hidden_clear']*result['hidden_cleared']))
+        chosen=result.get('bands_by_seat') or []
+        bands.update(x for x in chosen if x);combos['|'.join(str(x) for x in chosen)]+=1
+        for counts in result.get('model_action_types_by_seat',[]):
+            actions.update({ACTION_TYPES[i]:n for i,n in enumerate(counts)})
+        overlaps.extend(p['jaccard'] for p in result.get('purchase_overlap',[]) if p['jaccard'] is not None)
+    total_actions=sum(actions.values());negative=sum(-v for v in components.values() if v<0)
+    return dict(room_count=len(results),reward_totals=dict(components),reward_mean_per_room={k:v/max(1,len(results)) for k,v in components.items()},
+        negative_reward_fraction={k:-v/negative for k,v in components.items() if v<0} if negative else {},
+        band_counts=dict(bands),band_combinations=dict(combos),
+        duplicate_band_rooms=sum(len([b for b in r.get('bands_by_seat',[]) if b])>len(set(b for b in r.get('bands_by_seat',[]) if b)) for r in results),
+        action_counts=dict(actions),action_fraction={k:v/max(1,total_actions) for k,v in actions.items()},
+        mean_pair_purchase_jaccard=sum(overlaps)/len(overlaps) if overlaps else None,
+        overlap_interpretation='Shared purchases are a diagnostic, not proof of harmful competition; no diversity reward is applied.')
+
+
+def parameter_sample(model):
+    return {name:p.detach().flatten()[:64].float().cpu().clone() for name,p in model.named_parameters() if not name.startswith('value_head.')}
+
+
+def parameter_changes(model,before):
+    changes={k:0. for k in ('actor','adapter','critic','layout')}
+    for name,p in model.named_parameters():
+        if name not in before:continue
+        group='layout' if name.startswith('layout_') else 'critic' if name.startswith(('critic_head.','critic_encoder.')) else 'adapter' if name.startswith('team_') else 'actor'
+        changes[group]=max(changes[group],float((p.detach().flatten()[:64].float().cpu()-before[name]).abs().max()))
+    return changes
+
+
+def memory_check(cfg):
+    available=psutil.virtual_memory().available/2**30
+    if available<cfg.get('minimum_available_ram_gib',0):raise MemoryError(f'Available RAM {available:.2f} GiB below configured floor; stop this collection without updating')
+    return dict(available_ram_gib=available,learner_rss_gib=psutil.Process().memory_info().rss/2**30)
+
+
+@torch.no_grad()
+def critic_check(model,episodes,cfg,device):
+    from .repository_ppo import advantages
+    from .bc_batches import prepare_batch,evaluate_prepared,map_tensors
+    from stronghold_rl.model import amp_autocast
+    flat,_,returns=advantages(episodes,cfg)
+    indices=torch.linspace(0,len(flat)-1,min(cfg['microbatch'],len(flat))).long()
+    batch=map_tensors(prepare_batch([dict(flat[int(i)],returns=float(returns[i])) for i in indices]),lambda t:t.to(device))
+    was_training=model.training;model.eval()
+    try:
+        with amp_autocast(device,cfg['bf16']):pred=evaluate_prepared(model,batch)['value'].float().cpu()
+    finally:model.train(was_training)
+    target=returns[indices];variance=target.var(unbiased=False)
+    if not torch.isfinite(pred).all():raise FloatingPointError('Nonfinite critic audit')
+    return dict(samples=len(indices),prediction_mean=float(pred.mean()),target_mean=float(target.mean()),
+        mse=float((pred-target).square().mean()),explained_variance=float(1-(pred-target).var(unbiased=False)/variance) if variance>1e-8 else None)
+
+
+def evaluation_signature(cfg,checkpoint):
+    digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+    # Include all inference/encoding/rule wrapper code; exclude optimizer and monitoring-only changes.
+    files=['source-lock.json','layout_rl/model.py','layout_rl/inventory_policy.py','layout_rl/inventory_team.py',
+        'layout_rl/inventory_codec.py','layout_rl/observation.py','layout_rl/pool.py','layout_rl/gpu_pool.py','layout_rl/reward_tracking.py']
+    files.extend(str(p.relative_to(ROOT)).replace('\\','/') for p in (ROOT/'src').glob('*.mjs'))
+    keys=('workers','min_batch','batch_ms','eval_modes','eval_episodes_per_mode','eval_seed','evaluation_temperature','evaluation_bf16','prep_cap','engine_patch','policy_backend')
+    return dict(checkpoint_sha256=digest(checkpoint),settings={k:cfg.get(k) for k in keys},sources={f:digest(ROOT/f) for f in files},
+        host=socket.gethostname(),torch=torch.__version__,gpu=torch.cuda.get_device_name() if torch.cuda.is_available() else None)
+
+
+def reusable_baseline(cfg,checkpoint):
+    path=ROOT/cfg['baseline_file']
+    if not path.is_file():return None
+    baseline=json.loads(path.read_text(encoding='utf-8'))
+    if baseline.get('status')!='completed' or baseline['signature']!=evaluation_signature(cfg,checkpoint):return None
+    return baseline

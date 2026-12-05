@@ -1,0 +1,39 @@
+import os
+from pathlib import Path
+import random
+import torch
+import numpy as np
+from .model import TargetPolicy,PolicyConfig
+from .ppo import make_optimizer
+
+SCHEMA='target-layout-checkpoint/1'
+
+def rng_state():
+    return dict(torch=torch.get_rng_state(),cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+                numpy=np.random.get_state(),python=random.getstate())
+
+def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pending=False):
+    path=Path(path)
+    payload=dict(schema=SCHEMA,config=model.cfg.to_dict(),state_dict=model.state_dict(),optimizer=optimizer.state_dict(),
+        training_config=cfg,extra=dict(update=update,best_score=best,initialization=cfg['initialization'],evaluation_pending=evaluation_pending),rng=rng_state(),
+        observation_schema='five-variable-inventory-views+layout_flag/2',action_schema='economy19+joint_target145/1',
+        provenance=provenance or {})
+    temp=path.with_suffix('.tmp')
+    torch.save(payload,temp)
+    os.replace(temp,path)
+
+def load(path,catalog,device='cuda',restore_rng=False):
+    payload=torch.load(path,map_location='cpu',weights_only=False)
+    if payload.get('schema')!=SCHEMA:raise ValueError('Only new target-layout checkpoints are compatible; old PPO resume is forbidden')
+    if payload.get('action_schema')!='economy19+joint_target145/1':raise ValueError('Action schema mismatch')
+    if payload.get('observation_schema')!='five-variable-inventory-views+layout_flag/2':raise ValueError('Observation schema mismatch')
+    model=TargetPolicy(catalog,PolicyConfig.from_dict(payload['config'])).to(device)
+    model.load_state_dict(payload['state_dict'],strict=True)
+    optimizer,groups=make_optimizer(model,payload['training_config'])
+    optimizer.load_state_dict(payload['optimizer'])
+    if restore_rng:
+        state=payload['rng'];torch.set_rng_state(state['torch']);np.random.set_state(state['numpy']);random.setstate(state['python'])
+        if state['cuda']:
+            if not torch.cuda.is_available():raise RuntimeError('CUDA RNG checkpoint requires CUDA for exact resume')
+            torch.cuda.set_rng_state_all(state['cuda'])
+    return model,optimizer,groups,payload

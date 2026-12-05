@@ -1,0 +1,171 @@
+"""Shared economy policy plus a complete-target autoregressive layout head."""
+from __future__ import annotations
+import math
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+from . import runtime
+from .inventory_team import CoopPolicy
+from stronghold_rl.model import PolicyConfig, amp_autocast
+
+STASH=144
+DIRS=('RIGHT','UP','LEFT','DOWN')
+
+def can_match(rows,used):
+    """Bipartite assignment feasibility over engine-supplied legal tile masks.
+
+    This solves occupancy only; it contains no terrain or game-rule implementation.
+    """
+    owners={}
+    def visit(i,seen):
+        for tile,legal in enumerate(rows[i]):
+            if not legal or tile in used or tile in seen:continue
+            seen.add(tile)
+            if tile not in owners or visit(owners[tile],seen):owners[tile]=i;return True
+        return False
+    return all(visit(i,set()) for i in range(len(rows)))
+
+def expand_spec(spec,catalog):
+    rows=[]
+    for i,o in enumerate(spec['operators']):
+        rows.append(dict(source=o['source'],entity=catalog.entity_idx(o['id']),kind=0,op=i))
+    for g in spec['summons']:
+        for ordinal in range(g['count']):
+            rows.append(dict(source=spec['operators'][g['ownerIndex']]['source'],entity=catalog.entity_idx(g['id']),
+                kind=1,group=g,required=ordinal<g['required']))
+    return rows
+
+def choice_mask(row,spec,used,operator_choices):
+    mask=np.zeros(145,bool)
+    if row['kind']==0:
+        i=row['op'];remaining=[o['tiles'] for o in spec['operators'][i+1:]]
+        for tile,legal in enumerate(spec['operators'][i]['tiles']):
+            if legal and tile not in used and can_match(remaining,used|{tile}):mask[tile*4:tile*4+4]=True
+        if not mask.any():raise RuntimeError('Engine operator masks have no complete unique assignment')
+    else:
+        g=row['group'];owner_choice=operator_choices[g['ownerIndex']]
+        legal=g['legal'][owner_choice]
+        for tile,allowed in enumerate(legal):
+            if allowed and tile not in used:mask[tile*4:tile*4+4]=True
+        # The target may leave a summon in storage, including a formerly deployed
+        # one. Actual withdrawal capacity is still enforced by the original engine.
+        mask[STASH]=True
+    return mask
+
+def decoded_plan(spec,rows,choices):
+    operators=[];summons=[]
+    for row,choice in zip(rows,choices):
+        if choice==STASH:continue
+        cell,d=divmod(choice,4)
+        target=dict(row=9+cell//9,col=2+cell%9,dir=DIRS[d])
+        if row['kind']==0:operators.append(dict(uid=spec['operators'][row['op']]['uid'],**target))
+        else:summons.append(dict(ownerUid=row['group']['ownerUid'],tokenId=row['group']['id'],**target))
+    return dict(operators=operators,summons=summons)
+
+class TargetPolicy(CoopPolicy):
+    def __init__(self,catalog,config=None):
+        super().__init__(catalog,config or PolicyConfig(d_model=384,n_heads=8,n_layers=8,dim_ff=1024,dropout=0),'team')
+        d=self.cfg.d_model;w=128
+        self.layout_kind=nn.Embedding(2,d)
+        self.layout_unit=nn.Linear(d,w)
+        self.layout_global=nn.Linear(d,w)
+        self.layout_tile=nn.Linear(d,w)
+        self.layout_facing=nn.Embedding(4,w)
+        self.layout_stash=nn.Parameter(torch.randn(w)*.02)
+        self.layout_gru=nn.GRUCell(w,w)
+        self.layout_width=w
+        self.catalog=catalog
+        self.configure_trainable('full')
+
+    def randomize_all(self):
+        # Also independently initialize the cloned Transformer layers; never load
+        # old learned embeddings, team projections, value weights or optimizer state.
+        for m in self.modules():
+            if isinstance(m,nn.MultiheadAttention):m._reset_parameters()
+            elif isinstance(m,(nn.Linear,nn.Embedding,nn.LayerNorm,nn.GRUCell)):m.reset_parameters()
+        nn.init.normal_(self.layout_stash,std=.02)
+        self.configure_trainable('full')
+
+    def _layout_context(self,h):
+        tiles=self.layout_tile(h[:,12:48])
+        keys=(tiles[:,:,None]+self.layout_facing.weight[None,None]).reshape(len(h),144,-1)
+        keys=torch.cat((keys,self.layout_stash[None,None].expand(len(h),1,-1)),1)
+        return keys,torch.tanh(self.layout_global(h[:,0]))
+
+    def _layout_logits(self,h,keys,hidden,source,entity,kind):
+        b=torch.arange(len(h),device=h.device)
+        unit=self.layout_unit(h[b,source]+self.entity_emb(entity)+self.layout_kind(kind))
+        logits=torch.einsum('bd,bkd->bk',torch.tanh(unit+hidden),keys)/math.sqrt(self.layout_width)
+        return logits,unit
+
+    @torch.no_grad()
+    def act_layout(self,cat,cont,valid,specs,rngs,*,temperature=1.,device='cuda',bf16=False,encoded=None):
+        if temperature<0:raise ValueError('Sampling temperature must be nonnegative')
+        rows=[expand_spec(s,self.catalog) for s in specs]
+        used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows]
+        lengths=[len(x) for x in rows];b=len(rows)
+        lp=torch.zeros(b,device=device);entropy=torch.zeros_like(lp)
+        with amp_autocast(device,bf16):
+            if encoded is None:
+                h=self.encode_tokens(cat.to(device),cont.to(device),valid.to(device))
+                values=self.predict_values(h[:,1]).clone()
+            else:h,values=encoded
+            keys,hidden=self._layout_context(h)
+            for step in range(max(lengths,default=0)):
+                active=torch.tensor([step<n for n in lengths],device=device)
+                source=torch.tensor([r[step]['source'] if step<len(r) else 0 for r in rows],device=device)
+                entity=torch.tensor([r[step]['entity'] if step<len(r) else 0 for r in rows],device=device)
+                kind=torch.tensor([r[step]['kind'] if step<len(r) else 0 for r in rows],device=device)
+                cpu_mask=np.zeros((b,145),bool)
+                for i,r in enumerate(rows):
+                    if step<len(r):cpu_mask[i]=choice_mask(r[step],specs[i],used[i],ops[i])
+                    else:cpu_mask[i,STASH]=True
+                mask=torch.from_numpy(cpu_mask).to(device)
+                logits,unit=self._layout_logits(h,keys,hidden,source,entity,kind)
+                raw=logits.float().masked_fill(~mask,-1e9);logs=F.log_softmax(raw,-1)
+                if temperature==0:selected=raw.argmax(-1)
+                else:
+                    probs=F.softmax((logits.float()/temperature).masked_fill(~mask,-1e9),-1)
+                    uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],device=device,dtype=torch.float32).clamp(1e-7,1-1e-7)
+                    selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
+                lp+=logs.gather(1,selected[:,None]).squeeze(1)*active
+                entropy+=-(logs*logs.exp()).sum(-1)*active
+                next_hidden=self.layout_gru(unit+keys[torch.arange(b,device=device),selected],hidden)
+                hidden=torch.where(active[:,None],next_hidden,hidden)
+                for i,choice in enumerate(selected.cpu().tolist()):
+                    if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
+                    if step>=lengths[i]:continue
+                    choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()))
+                    if rows[i][step]['kind']==0:ops[i].append(choice)
+                    if choice!=STASH:used[i].add(choice//4)
+        records=[]
+        for i,r in enumerate(rows):
+            records.append(dict(source=torch.tensor([x['source'] for x in r],dtype=torch.long),
+                entity=torch.tensor([x['entity'] for x in r],dtype=torch.long),kind=torch.tensor([x['kind'] for x in r],dtype=torch.long),
+                choices=torch.tensor(choices[i],dtype=torch.long),masks=torch.stack(masks[i]) if masks[i] else torch.empty((0,145),dtype=torch.bool)))
+        return dict(plans=[decoded_plan(s,r,c) for s,r,c in zip(specs,rows,choices)],records=records,
+            log_prob=lp.cpu().tolist(),value=values.float().cpu().tolist(),
+            entropy=(entropy/torch.tensor(lengths,device=device).clamp_min(1)).cpu().tolist())
+
+    def evaluate_layout(self,cat,cont,valid,records):
+        h=self.encode_tokens(cat,cont,valid);value=self.predict_values(h[:,1]).clone()
+        keys,hidden=self._layout_context(h);device=h.device;b=len(records)
+        lengths=[len(r['choices']) for r in records]
+        lp=torch.zeros(b,device=device);entropy=torch.zeros_like(lp)
+        for step in range(max(lengths,default=0)):
+            active=torch.tensor([step<n for n in lengths],device=device)
+            fields={k:torch.tensor([int(r[k][step]) if step<lengths[i] else (STASH if k=='choices' else 0)
+                for i,r in enumerate(records)],device=device) for k in ('source','entity','kind','choices')}
+            mask=torch.zeros((b,145),dtype=torch.bool,device=device);mask[:,STASH]=True
+            for i,r in enumerate(records):
+                if step<lengths[i]:mask[i]=r['masks'][step].to(device)
+            logits,unit=self._layout_logits(h,keys,hidden,fields['source'],fields['entity'],fields['kind'])
+            logs=F.log_softmax(logits.float().masked_fill(~mask,-1e9),-1)
+            selected=fields['choices']
+            if not mask.gather(1,selected[:,None]).all():raise ValueError('Stored layout choice violates its rollout mask')
+            lp=lp+logs.gather(1,selected[:,None]).squeeze(1)*active
+            entropy=entropy-(logs*logs.exp()).sum(-1)*active
+            hidden=torch.where(active[:,None],self.layout_gru(unit+keys[torch.arange(b,device=device),selected],hidden),hidden)
+        # Zero-choice layouts still have a valid value loss and exactly zero policy log probability.
+        return dict(log_prob=lp,entropy=entropy/torch.tensor(lengths,device=device).clamp_min(1),value=value)

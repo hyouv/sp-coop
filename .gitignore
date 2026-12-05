@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.pt
+*.pt.gz
+*.jsonl
+*.log
+**/runs/
+**/checkpoints/
+**/reports/
+**/layout_actions/
+**/source_snapshot/
+coop_local/experiment.json

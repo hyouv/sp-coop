@@ -1,0 +1,155 @@
+import json
+import unittest
+from copy import deepcopy
+import torch
+import test_learning as legacy
+from layout_rl.runtime import ROOT
+from layout_rl import repository_ppo as repo
+from layout_rl.ppo import make_optimizer
+from layout_rl.experiment import validate_config
+from layout_rl.reward_tracking import RewardTracker
+
+
+class RepositoryMathChecks(unittest.TestCase):
+    def setUp(self):self.cfg=json.loads((ROOT/'config/ppo-repository-normal.json').read_text())
+
+    def test_schedule_preserves_repository_horizon_and_warmup(self):
+        validate_config(self.cfg)
+        for n in range(1,6):self.assertTrue(repo.schedule(self.cfg,n)['critic_only'])
+        first=repo.schedule(self.cfg,6);last=repo.schedule(self.cfg,360)
+        self.assertFalse(first['critic_only']);self.assertEqual(first['learning_rates']['actor'],2.5e-5)
+        self.assertEqual(first['learning_rates']['critic'],1e-4)
+        self.assertEqual(repo.schedule(self.cfg,106)['reference_coefficient'],0.)
+        self.assertEqual(last['learning_rates']['actor'],4e-6)
+        self.assertEqual(last['learning_rates']['critic'],3e-5)
+        self.assertAlmostEqual(last['entropy_coefficient'],.0008)
+        self.assertGreater(repo.schedule(self.cfg,25)['learning_rates']['actor'],2.4e-5)
+
+    def test_gae_opening_mc_and_intra_round_decay(self):
+        ep=[dict(kind='economy',a_type=a,done=i==3,value=0.,reward=float(i==3),round_end=i==1)
+            for i,a in enumerate([14,0,16,0])]
+        _,adv,ret=repo.advantages([ep],self.cfg)
+        torch.testing.assert_close(ret,torch.tensor([.97,.97*.95*.95,1.,1.]))
+        self.assertAlmostEqual(float(adv[[0,2]].mean()),0.,places=5)
+        self.assertAlmostEqual(float(adv[[1,3]].mean()),0.,places=5)
+
+    def test_microbatch_conditional_entropy_has_exact_logical_gradient(self):
+        cfg=dict(self.cfg,critic_only=False)
+        rows=[dict(kind='economy',phase='CHOICE' if i==3 else 'PREP',a_type=0,old_log_prob=0.) for i in range(5)]
+        p=torch.tensor(.13,requires_grad=True)
+        def output(n):
+            return dict(log_prob=p.expand(n),value=(p*2).expand(n),entropy=(p*3).expand(n),full_entropy=(p*4).expand(n))
+        whole,_=repo.objective(output(5),rows,torch.ones(5),torch.zeros(5),cfg,torch.zeros(5),5,1)
+        expected=torch.autograd.grad(whole,p)[0]
+        pieces=[]
+        for start in (0,2,4):
+            sub=rows[start:start+2];n=len(sub)
+            loss,_=repo.objective(output(n),sub,torch.ones(n),torch.zeros(n),cfg,torch.zeros(n),5,1)
+            pieces.append(loss*n/5)
+        actual=torch.autograd.grad(sum(pieces),p)[0]
+        torch.testing.assert_close(actual,expected,rtol=1e-6,atol=1e-7)
+
+    def test_reward_counters_include_terminal_and_forced_interventions(self):
+        def row(i):return dict(kind='economy',phase='PREP',progress=i,timeouts=i,repeat_states=i,
+            team_lp_loss_fraction=i*.1,done=i==1,value=0.,a_type=0)
+        ep=[row(0),row(1)]
+        result=dict(rounds_passed=2,timeouts=2,repeat_states=3,team_lp_loss_fraction=.3,victory=False,hidden_cleared=False)
+        repo.reweight_rooms([ep],[result],self.cfg)
+        self.assertAlmostEqual(ep[0]['reward'],-.0005+.04-.25-.015-.015)
+        self.assertAlmostEqual(ep[1]['reward'],-.0005+.04-.25-.03-.03-1.5)
+
+    def test_repeat_tracking_is_per_seat_and_excludes_intentional_layout_phase(self):
+        def frame(seat,rnd,lps):return dict(seat=seat,phase='PREP',own={},pub=dict(round=rnd,players=[dict(seat=i,lp=lp) for i,lp in enumerate(lps)]))
+        t=RewardTracker()
+        t.observe(frame(0,1,[10]*4),decision=True)
+        t.observe(frame(1,1,[10]*4),decision=True)
+        t.observe(frame(0,1,[10]*4),decision=True,is_layout=True)
+        self.assertEqual(t.repeats,0)
+        t.observe(frame(0,1,[10]*4),decision=True)
+        self.assertEqual(t.repeats,1)
+        t.observe(frame(0,2,[5,10,10,10]),decision=True)
+        self.assertEqual(t.loss_fraction,.125)
+        self.assertEqual(t.repeats,1)
+
+
+class RepositoryLearningChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):legacy.LearningChecks.setUpClass()
+
+    def fixture(self):
+        fixture=legacy.LearningChecks();fixture.setUp();rows,_=fixture.records()
+        for i,row in enumerate(rows):row.update(reward=float(i==1),done=i==1,round_end=False,phase='CHOICE' if i==0 else 'PREP')
+        cfg=json.loads((ROOT/'config/ppo-repository-normal.json').read_text())
+        cfg.update(model=fixture.cfg['model'],bf16=False,minibatch=4,microbatch=2,epochs=2,target_kl=100.)
+        return fixture,rows,cfg
+
+    def test_warmup_freezes_actor_and_joint_phase_resets_optimizer(self):
+        f,rows,cfg=self.fixture();opt,groups=make_optimizer(f.model,cfg)
+        before={n:p.detach().clone() for n,p in f.model.named_parameters()}
+        current=repo.configure_update(f.model,opt,cfg,1)
+        stats=repo.update(f.model,opt,groups,[rows],current,'cpu')
+        self.assertEqual(stats['stage'],'critic');self.assertGreater(stats['grad_critic'],0)
+        self.assertEqual(stats['grad_actor'],0);self.assertEqual(stats['data_passes'],2)
+        for n,p in f.model.named_parameters():
+            if not n.startswith(('critic_head.','critic_encoder.')):self.assertTrue(torch.equal(p,before[n]),n)
+        self.assertTrue(opt.state)
+        current=repo.configure_update(f.model,opt,cfg,6)
+        self.assertFalse(opt.state)
+        self.assertTrue(all(p.requires_grad for p in groups['actor']))
+        self.assertTrue(all(not p.requires_grad for n,p in f.model.named_parameters() if n.startswith('value_head.')))
+
+    def test_full_update_consumes_epoch_and_reference_stays_unchanged(self):
+        f,rows,cfg=self.fixture();reference=deepcopy(f.model).requires_grad_(False)
+        before={n:p.detach().clone() for n,p in reference.named_parameters()}
+        opt,groups=make_optimizer(f.model,cfg);current=repo.configure_update(f.model,opt,cfg,6)
+        current['target_kl']=1e-9
+        for row in rows:row['old_log_prob']=float(row['old_log_prob'])+1.
+        stats=repo.update(f.model,opt,groups,[deepcopy(rows) for _ in range(3)],current,'cpu',reference)
+        self.assertEqual(stats['samples_processed'],6);self.assertEqual(stats['optimizer_steps'],2)
+        self.assertTrue(stats['early_stop']);self.assertEqual(stats['data_passes'],1)
+        for key in ('actor','adapter','layout','critic'):self.assertGreater(stats['grad_'+key],0)
+        for n,p in reference.named_parameters():self.assertTrue(torch.equal(p,before[n]),n)
+
+    def test_greedy_layout_is_rng_independent(self):
+        import numpy as np
+        f,_,_=self.fixture();c,x,v,_=legacy.encode(f.fixture['layout'],f.catalog,True)
+        def act(seed):return f.model.act_layout(c[None],x[None],v[None],[f.fixture['layout']['layout_spec']],
+            [np.random.default_rng(seed)],temperature=0,device='cpu')['plans']
+        self.assertEqual(act(1),act(99))
+
+    def test_driver_resume_at_warmup_boundary_preserves_reference_and_selection(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from contextlib import nullcontext
+        from layout_rl.experiment import train,digest
+        from layout_rl.checkpoint import save,load
+        f,rows,cfg=self.fixture()
+        cfg.update(initialization='random_all',workers=1,min_batch=1,updates=5,eval_every=20,
+            episodes_per_update=1,eval_episodes_per_mode=1,eval_modes=['mode_multi_normal'],epochs=1)
+        for i,row in enumerate(rows):row.update(progress=i,timeouts=0,repeat_states=0,team_lp_loss_fraction=0.)
+        class StubPool:
+            def __init__(self,*a,**kw):pass
+            def __enter__(self):return self
+            def __exit__(self,*a):pass
+            def collect(self,model,cases,**kw):
+                results=[dict(mode=c['mode'],victory=True,hidden_reached=False,hidden_cleared=False,
+                    rounds_passed=2,timeouts=0,repeat_states=0,team_lp_loss_fraction=0.) for c in cases]
+                return ([deepcopy(rows)] if kw['training'] else []),results,dict(win_rate=1.,avg_rounds=2.,episodes=len(results))
+        with tempfile.TemporaryDirectory(dir=ROOT/'reports') as temp:
+            directory=Path(temp);ref=directory/'reference.pt';start=directory/'start.pt';run=directory/'run'
+            opt,_=make_optimizer(f.model,cfg);save(ref,f.model,opt,cfg,0,None)
+            cfg.update(reference_checkpoint=str(ref),reference_sha256=digest(ref));save(start,f.model,opt,cfg,0,None)
+            with patch('layout_rl.gpu_pool.AsyncGPUPool',StubPool),patch('layout_rl.experiment.Resources',lambda _:nullcontext()),patch('layout_rl.experiment.emit'):
+                train(cfg,run,start,'cpu')
+                _,_,_,p=load(run/'last.pt',f.catalog,'cpu')
+                self.assertEqual(p['extra']['update'],5);self.assertEqual(p['extra']['best_score'],(1.,0.,2.))
+                train(dict(cfg,updates=6),run,run/'last.pt','cpu',resume=True)
+                _,optimizer,_,p=load(run/'last.pt',f.catalog,'cpu')
+                self.assertEqual(p['extra']['update'],6)
+                self.assertTrue(all(int(s['step'])==1 for s in optimizer.state.values()))
+                self.assertEqual(p['provenance']['frozen_bc_reference']['sha256'],digest(ref))
+                self.assertEqual(json.loads((run/'status.json').read_text())['phase'],'completed_paused')
+
+
+if __name__=='__main__':unittest.main()
