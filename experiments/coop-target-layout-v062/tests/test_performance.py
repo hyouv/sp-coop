@@ -388,6 +388,180 @@ class PerformanceChecks(unittest.TestCase):
             self.assertEqual(pred_econ[i][0],pred_sync[i][0])
             self.assertAlmostEqual(pred_econ[i][2],pred_sync[i][2],places=6)
 
+
+    def test_perf_config_validates_with_tuned_double_buffer_params(self):
+        import json
+        from pathlib import Path
+        from layout_rl.experiment import validate_config
+        cfg=json.loads((Path(__file__).resolve().parents[1]/'config'/'ppo-60workers-perf.json').read_text())
+        validate_config(cfg)
+        self.assertEqual(cfg['min_batch'],24)
+        self.assertEqual(cfg['batch_ms'],2)
+        self.assertEqual(cfg['microbatch'],512)
+
+    def test_async_gpu_pool_prequeues_second_batch_for_double_buffering(self):
+        from multiprocessing import Pipe
+        import threading
+        from types import SimpleNamespace
+        import numpy as np
+        from layout_rl.gpu_pool import AsyncGPUPool
+
+        pool=AsyncGPUPool.__new__(AsyncGPUPool)
+        pool.workers=5;pool.min_batch=4;pool.batch_ms=2
+        pool.copy_stream=None;pool.inference_stream=None
+        pool.conns=[];threads=[]
+        batch0_started=threading.Event()
+        batch1_queued=threading.Event()
+        prepare_calls=0
+        raw=(np.zeros((5,12),np.int32),np.zeros((5,28),np.float32),np.ones(5,bool))
+
+        def actor(conn,slot):
+            try:
+                while True:
+                    msg=conn.recv()
+                    if msg[0]=='close':return
+                    _,case,version,_=msg
+                    if slot in (2,3):
+                        batch0_started.wait(timeout=2.0)
+                    elif slot==4:
+                        batch1_queued.wait(timeout=2.0)
+                    meta=dict(kind='economy',phase='PREP',progress=0,timeouts=0,round=1,case_seed=case['seed'])
+                    conn.send(('obs_shared',slot,meta,None,raw))
+                    reply=conn.recv()
+                    if reply[0]=='close':return
+                    conn.send(('done',slot,dict(case,victory=True,rounds_passed=14,timeouts=0,hidden_cleared=False,forced=[0]*4,rejected=0)))
+            finally:
+                conn.close()
+
+        for slot in range(5):
+            parent,child=Pipe();pool.conns.append(parent)
+            t=threading.Thread(target=actor,args=(child,slot));t.start();threads.append(t)
+
+        pool._read=lambda slot,descriptor:descriptor
+        orig_prepare=pool._prepare
+        def tracking_prepare(slots,observations,samplers,device):
+            nonlocal prepare_calls
+            prepare_calls+=1
+            batch=orig_prepare(slots,observations,samplers,device)
+            if prepare_calls>=2:
+                batch1_queued.set()
+            return batch
+        pool._prepare=tracking_prepare
+
+        def fake_predict(model,batch,version,*args):
+            if not batch0_started.is_set():
+                batch0_started.set()
+                batch1_queued.wait(timeout=2.0)
+            return {i:(('act',version,0,0,0,0),dict(a_type=0),0.,0.) for i in range(len(batch['slots']))},None,0.001
+        pool._predict=fake_predict
+
+        try:
+            cases=[dict(seed=100+i,mode='normal') for i in range(5)]
+            episodes,results,stats=pool.collect(SimpleNamespace(eval=lambda:None),cases,version=1,temperature=0,training=False,device='cpu')
+            self.assertEqual(len(results),5)
+            self.assertEqual(stats['peak_pending_batches'],2)
+            self.assertTrue(batch1_queued.is_set())
+        finally:
+            batch0_started.set();batch1_queued.set()
+            for conn in pool.conns:
+                try:conn.send(('close',))
+                except (OSError,EOFError):pass
+            for t in threads:t.join(3);self.assertFalse(t.is_alive())
+            for conn in pool.conns:conn.close()
+
+
+    def test_async_gpu_pool_does_not_busy_spin_when_pending_full_and_ready_nonempty(self):
+        from multiprocessing import Pipe
+        import threading
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import numpy as np
+        import layout_rl.gpu_pool as gpu_pool_mod
+        from layout_rl.gpu_pool import AsyncGPUPool
+
+        pool=AsyncGPUPool.__new__(AsyncGPUPool)
+        pool.workers=6;pool.min_batch=2;pool.batch_ms=2
+        pool.copy_stream=None;pool.inference_stream=None
+        pool.conns=[];threads=[]
+        batch0_started=threading.Event()
+        batch1_queued=threading.Event()
+        slots45_sent=threading.Event()
+        prepare_calls=0
+        sleep_calls=0
+        sent_tail=0
+        sent_lock=threading.Lock()
+        raw=(np.zeros((5,12),np.int32),np.zeros((5,28),np.float32),np.ones(5,bool))
+
+        def actor(conn,slot):
+            nonlocal sent_tail
+            try:
+                while True:
+                    msg=conn.recv()
+                    if msg[0]=='close':return
+                    _,case,version,_=msg
+                    if slot in (2,3):
+                        batch0_started.wait(timeout=2.0)
+                    elif slot in (4,5):
+                        batch1_queued.wait(timeout=2.0)
+                    meta=dict(kind='economy',phase='PREP',progress=0,timeouts=0,round=1,case_seed=case['seed'])
+                    conn.send(('obs_shared',slot,meta,None,raw))
+                    if slot in (4,5):
+                        with sent_lock:
+                            sent_tail+=1
+                            if sent_tail==2:slots45_sent.set()
+                    reply=conn.recv()
+                    if reply[0]=='close':return
+                    conn.send(('done',slot,dict(case,victory=True,rounds_passed=14,timeouts=0,hidden_cleared=False,forced=[0]*4,rejected=0)))
+            finally:
+                conn.close()
+
+        for slot in range(6):
+            parent,child=Pipe();pool.conns.append(parent)
+            t=threading.Thread(target=actor,args=(child,slot));t.start();threads.append(t)
+
+        pool._read=lambda slot,descriptor:descriptor
+        orig_prepare=pool._prepare
+        def tracking_prepare(slots,observations,samplers,device):
+            nonlocal prepare_calls
+            prepare_calls+=1
+            batch=orig_prepare(slots,observations,samplers,device)
+            if prepare_calls>=2:
+                batch1_queued.set()
+            return batch
+        pool._prepare=tracking_prepare
+
+        def fake_predict(model,batch,version,*args):
+            if not batch0_started.is_set():
+                batch0_started.set()
+                slots45_sent.wait(timeout=2.0)
+                # Hold gpu-policy thread long enough while inflight is empty, pending==2, ready==2
+                # to ensure the main collect loop yields via sleep(.001) instead of busy-spinning.
+                time.sleep(0.025)
+            return {i:(('act',version,0,0,0,0),dict(a_type=0),0.,0.) for i in range(len(batch['slots']))},None,0.001
+        pool._predict=fake_predict
+
+        real_sleep=time.sleep
+        def counted_sleep(sec):
+            nonlocal sleep_calls
+            sleep_calls+=1
+            real_sleep(sec)
+
+        try:
+            cases=[dict(seed=200+i,mode='normal') for i in range(6)]
+            with patch.object(gpu_pool_mod.time,'sleep',side_effect=counted_sleep):
+                episodes,results,stats=pool.collect(SimpleNamespace(eval=lambda:None),cases,version=1,temperature=0,training=False,device='cpu')
+            self.assertEqual(len(results),6)
+            self.assertEqual(stats['peak_pending_batches'],2)
+            self.assertGreaterEqual(sleep_calls,5)
+        finally:
+            batch0_started.set();batch1_queued.set();slots45_sent.set()
+            for conn in pool.conns:
+                try:conn.send(('close',))
+                except (OSError,EOFError):pass
+            for t in threads:t.join(3);self.assertFalse(t.is_alive())
+            for conn in pool.conns:conn.close()
+
 if __name__=='__main__':unittest.main()
 
 

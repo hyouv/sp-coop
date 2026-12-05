@@ -169,9 +169,14 @@ class AsyncGPUPool(LayoutPool):
                         record_item(slot,meta,raw,('layout',version,out['plans'][j]),dict(layout=out['records'][j],a_type=-1),float(out['log_prob'][j]),float(out['value'][j]))
                         items+=1
                     del out,layout_items,fut
+                min_prequeue=max(1,self.min_batch//2)
                 timeout=.002 if (pending or ready or pending_layouts) else .2
+                if ready and len(pending)<2 and ready_since is not None and (not pending or len(ready)>=min_prequeue):
+                    timeout=min(timeout,max(0.0,self.batch_ms/1000-(time.monotonic()-ready_since)))
                 if inflight:readable=wait([self.conns[s] for s in inflight],timeout=timeout)
-                else:readable=[];time.sleep(.001)
+                else:
+                    readable=[]
+                    if not (ready and len(pending)<2):time.sleep(.001)
                 for conn in readable:
                     msg=conn.recv();kind,slot=msg[:2];last_event=time.monotonic();inflight.discard(slot)
                     if kind=='obs_shared':
@@ -204,9 +209,16 @@ class AsyncGPUPool(LayoutPool):
                         launch(slot)
                     else:raise RuntimeError(msg)
                 peak_ready=max(peak_ready,len(ready));now=time.monotonic()
-                # While a GPU batch is active, wait for enough work to avoid prematurely
-                # queueing tiny batches. Once idle, use the configured latency ceiling.
-                dispatch=ready and len(pending)<2 and (len(ready)>=self.min_batch or not inflight or (not pending and now-ready_since>=self.batch_ms/1000))
+                # Dynamic double-buffering: keep up to 2 queued batches so batch[t+1]
+                # is packed and H2D-copied while batch[t] executes on GPU. When GPU already
+                # has 1 active batch, pre-queue on full min_batch or once ready >= half
+                # min_batch past batch_ms; when GPU is idle, flush on batch_ms.
+                timeout_ready=ready_since is not None and (now-ready_since)>=self.batch_ms/1000
+                dispatch=ready and len(pending)<2 and (
+                    len(ready)>=self.min_batch
+                    or not inflight
+                    or (timeout_ready and (not pending or len(ready)>=min_prequeue))
+                )
                 if dispatch:
                     slots=list(ready);observations=[ready.pop(s) for s in slots];ready_since=None
                     batch=self._prepare(slots,observations,samplers,device)
