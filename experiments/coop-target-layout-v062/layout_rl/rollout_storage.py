@@ -60,3 +60,6 @@ class RolloutArena:
         for dst,src in zip(views,(cat,cont,valid)):dst.copy_(torch.as_tensor(src))
         self.offset+=n;self.bytes_used+=n*BYTES_PER_TOKEN
         return views
+
+    def release_old_chunks(self):
+        if len(self.chunks)>1:self.chunks=self.chunks[-1:]
