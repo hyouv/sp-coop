@@ -253,7 +253,47 @@ class PerformanceChecks(unittest.TestCase):
             self.assertEqual(h122.shape,(4,122,model.cfg.d_model))
             self.assertEqual(v122_pred.shape,(4,))
 
+
+    @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
+    def test_compiled_bucket_padding_matches_eager_for_overflow_inventory(self):
+        from layout_rl.performance import configure_performance
+        f,_,_=repository.RepositoryLearningChecks().fixture()
+        model=f.model.cuda().train()
+        c122=torch.randint(0,5,(4,5*122,12),dtype=torch.int16,device='cuda')
+        f122=torch.randn(4,5*122,28,device='cuda')
+        v122=torch.ones(4,5*122,dtype=torch.bool,device='cuda');v122[:,500:]=False
+
+        configure_performance(model,{'performance':{'vectorized_embeddings':True,'compile_encoder':False}})
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            he=model.encode_tokens(c122,f122,v122,compute_value=True)
+            ve=model.predict_values(he[:,1]).clone()
+        (he.sum()+ve.sum()).backward()
+        ge=torch.cat([p.grad.detach().float().cpu().reshape(-1) for p in model.parameters() if p.requires_grad and p.grad is not None])
+
+        configure_performance(model,{'performance':{'vectorized_embeddings':True,'compile_encoder':True}})
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            hc=model.encode_tokens(c122,f122,v122,compute_value=True)
+            vc=model.predict_values(hc[:,1]).clone()
+        (hc.sum()+vc.sum()).backward()
+        gc=torch.cat([p.grad.detach().float().cpu().reshape(-1) for p in model.parameters() if p.requires_grad and p.grad is not None])
+        cos=float(torch.nn.functional.cosine_similarity(ge.unsqueeze(0),gc.unsqueeze(0)))
+        self.assertGreater(cos,0.995)
+        self.assertLess(float((vc.float()-ve.float()).abs().max()),2e-2)
+        self.assertEqual(hc.shape,(4,122,model.cfg.d_model))
+
+        # Overflow beyond 133 falls back cleanly to eager
+        c135=torch.randint(0,5,(4,5*135,12),dtype=torch.int16,device='cuda')
+        f135=torch.randn(4,5*135,28,device='cuda')
+        v135=torch.ones(4,5*135,dtype=torch.bool,device='cuda')
+        model.eval()
+        with torch.inference_mode(),torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            h135=model.encode_tokens(c135,f135,v135,compute_value=True)
+            self.assertEqual(h135.shape,(4,135,model.cfg.d_model))
+
 if __name__=='__main__':unittest.main()
+
 
 
 

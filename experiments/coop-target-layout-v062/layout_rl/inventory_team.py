@@ -172,9 +172,21 @@ class CoopPolicy(StrongholdPolicyNet):
 
     def encode_tokens(self,cat_ids,cont_feats,valid_mask,*,compute_value=True):
         if cat_ids.shape[1]%5 or cat_ids.shape[1]<605:raise ValueError('Expected five inventory view blocks')
-        use_compiled=(self._compiled_encoder is not None and cat_ids.is_cuda and cat_ids.shape[1]==605 and cat_ids.shape[0]>=2)
-        fn=self._compiled_encoder if use_compiled else self._encode_tokens_and_value
-        h,team_value=fn(cat_ids,cont_feats,valid_mask,compute_value)
+        n=cat_ids.shape[1]//5
+        if self._compiled_encoder is not None and cat_ids.is_cuda and cat_ids.shape[0]>=2:
+            if n==121:
+                h,team_value=self._compiled_encoder(cat_ids,cont_feats,valid_mask,compute_value)
+            elif n<=133:
+                pad=133-n;b=cat_ids.shape[0]
+                p_cat=nn.functional.pad(cat_ids.reshape(b,5,n,12),(0,0,0,pad)).reshape(b,5*133,12)
+                p_cont=nn.functional.pad(cont_feats.reshape(b,5,n,28),(0,0,0,pad)).reshape(b,5*133,28)
+                p_valid=nn.functional.pad(valid_mask.reshape(b,5,n),(0,pad),value=False).reshape(b,5*133)
+                h,team_value=self._compiled_encoder(p_cat,p_cont,p_valid,compute_value)
+                h=h[:,:n]
+            else:
+                h,team_value=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
+        else:
+            h,team_value=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
         self._team_value=team_value
         return h
 
