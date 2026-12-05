@@ -11,3 +11,4 @@ __pycache__/
 **/layout_actions/
 **/source_snapshot/
 coop_local/experiment.json
+.DS_Store
