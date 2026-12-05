@@ -29,7 +29,11 @@ def prepare_batch(rows):
         selected=[rows[i] for i in indices]
         tensors={}
         if kind=='economy':
-            tensors.update({k:torch.stack([pad_pointer_mask(r[k],n) if k in ('src_mask','tgt_mask') else r[k] for r in selected]) for k in MASK_KEYS})
+            for k in MASK_KEYS:
+                if k in ('src_mask','tgt_mask') and not all(len(r[k])==n for r in selected):
+                    tensors[k]=torch.stack([pad_pointer_mask(r[k],n) for r in selected])
+                else:
+                    tensors[k]=torch.stack([r[k] for r in selected])
             tensors.update({k:torch.tensor([r[k] for r in selected]) for k in ACTION_KEYS})
             reductions[kind]=dict(indices=torch.tensor(indices),scale=torch.ones(len(indices)))
         else:
@@ -86,12 +90,13 @@ def prepared_objective(out,batch):
 
 class CudaBatchPrefetch:
     """Two CPU batches queued ahead, one next batch copied on a CUDA stream."""
-    def __init__(self,rows,order,batch_size=256,device='cuda',copy_stream=None):
+    def __init__(self,rows,order,batch_size=256,device='cuda',copy_stream=None,*,workers=2,prefetch=3):
         self.rows=rows;self.order=order.tolist();self.batch_size=batch_size;self.device=device
         self.count=math.ceil(len(order)/batch_size);self.submit_at=0;self.futures=[];self.retained=[]
+        self.prefetch=max(2,int(prefetch))
         from .pinned_staging import PinnedStaging
         self.staging=PinnedStaging()
-        self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='pinned-batch')
+        self.pool=ThreadPoolExecutor(max_workers=max(1,int(workers)),thread_name_prefix='pinned-batch')
         self.stream=copy_stream if copy_stream is not None else torch.cuda.Stream(device=device)
         self.next_batch=None;self.next_event=None
         try:self._fill();self._load()
@@ -99,7 +104,7 @@ class CudaBatchPrefetch:
     def _prepare(self,indices):
         return self.staging.pin(prepare_batch([self.rows[i] for i in indices]))
     def _fill(self):
-        while len(self.futures)<2 and self.submit_at<self.count:
+        while len(self.futures)<self.prefetch and self.submit_at<self.count:
             start=self.submit_at*self.batch_size
             self.futures.append(self.pool.submit(self._prepare,self.order[start:start+self.batch_size]));self.submit_at+=1
     def _load(self):

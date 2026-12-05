@@ -15,7 +15,14 @@ def encode_observation(frame,catalog,prep,layout=False):
     return (cat,cont,valid),dec
 
 def pack_observations(observations):
-    n=max(len(o[0])//5 for o in observations);result=[]
+    lengths=[len(o[0]) for o in observations]
+    if lengths and min(lengths)==max(lengths):
+        return (
+            torch.stack([torch.as_tensor(o[0]).to(torch.int16) for o in observations]),
+            torch.stack([torch.as_tensor(o[1]).to(torch.float32) for o in observations]),
+            torch.stack([torch.as_tensor(o[2]).to(torch.bool) for o in observations]),
+        )
+    n=max(lengths)//5;result=[]
     for column,tail,dtype in ((0,(12,),torch.int16),(1,(28,),torch.float32),(2,(),torch.bool)):
         out=torch.zeros((len(observations),5,n,*tail),dtype=dtype)
         for i,o in enumerate(observations):

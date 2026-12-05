@@ -107,9 +107,11 @@ class AsyncGPUPool(LayoutPool):
                         device=device,amp_bf16=bf16,sample_uniforms=branch['uniforms'],encoded=encoded)
                     for j,i in enumerate(indices):
                         action=[int(out[k][j]) for k in ('a_type','a_src','a_tgt','a_opt')]
-                        extra={k:out[k][j].clone() for k in ('type_mask','src_mask','has_src','band_mask','has_band','tgt_mask','has_tgt','opt_mask','has_opt')}
+                        extra={k:out[k][j].clone() for k in ('type_mask','has_src','band_mask','has_band','has_tgt','opt_mask','has_opt')}
                         own_tokens=len(batch['observations'][i][2][0])//5
-                        for key in ('src_mask','tgt_mask'):extra[key]=pad_pointer_mask(extra[key],own_tokens).clone()
+                        for key in ('src_mask','tgt_mask'):
+                            m=out[key][j]
+                            extra[key]=(pad_pointer_mask(m,own_tokens) if len(m)!=own_tokens else m).clone()
                         extra.update(zip(('a_type','a_src','a_tgt','a_opt'),action))
                         predicted[i]=( ('act',version,*action),extra,float(out['log_prob'][j]),float(out['value'][j]) )
                 else:

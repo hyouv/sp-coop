@@ -292,7 +292,23 @@ class PerformanceChecks(unittest.TestCase):
             h135=model.encode_tokens(c135,f135,v135,compute_value=True)
             self.assertEqual(h135.shape,(4,135,model.cfg.d_model))
 
+
+    def test_pack_observations_uniform_fast_path_matches_mixed_path(self):
+        import numpy as np
+        from layout_rl.observation import pack_observations
+        arena=RolloutArena(chunk_bytes=100000)
+        np_obs=[(np.random.randint(0,100,(605,12),dtype=np.int32),np.random.randn(605,28).astype(np.float32),np.random.rand(605)>.5) for _ in range(4)]
+        arena_obs=[arena.append(*o) for o in np_obs]
+        for obs_list in (np_obs,arena_obs):
+            fast=pack_observations(obs_list)
+            # Force mixed-length path by appending a padded longer dummy then slicing
+            longer=tuple(np.pad(np.asarray(x).reshape(5,121,*np.asarray(x).shape[1:]),[(0,0),(0,1)]+[(0,0)]*(np.asarray(x).ndim-1)).reshape(-1,*np.asarray(x).shape[1:]) for x in obs_list[0])
+            slow=pack_observations(obs_list+[longer])
+            for a,b in zip(fast,slow):
+                torch.testing.assert_close(a,b[:-1].reshape(4,5,122,*b.shape[2:])[:,:,:121].reshape(4,605,*b.shape[2:]),rtol=0,atol=0)
+
 if __name__=='__main__':unittest.main()
+
 
 
 
