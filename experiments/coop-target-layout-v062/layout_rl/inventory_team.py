@@ -135,6 +135,7 @@ class CoopPolicy(StrongholdPolicyNet):
     def enable_compiled_encoder(self,enabled=True,*,mode='default',dynamic=True):
         if not enabled or not torch.cuda.is_available():
             self._compiled_encoder=None;self._compile_config=None;return
+        torch._dynamo.config.cache_size_limit=max(torch._dynamo.config.cache_size_limit,32)
         cfg_key=(mode,bool(dynamic))
         if self._compiled_encoder is None or self._compile_config!=cfg_key:
             self._compiled_encoder=torch.compile(self._encode_tokens_and_value,mode=mode,dynamic=bool(dynamic))
@@ -171,7 +172,8 @@ class CoopPolicy(StrongholdPolicyNet):
 
     def encode_tokens(self,cat_ids,cont_feats,valid_mask,*,compute_value=True):
         if cat_ids.shape[1]%5 or cat_ids.shape[1]<605:raise ValueError('Expected five inventory view blocks')
-        fn=self._compiled_encoder if (self._compiled_encoder is not None and cat_ids.is_cuda) else self._encode_tokens_and_value
+        use_compiled=(self._compiled_encoder is not None and cat_ids.is_cuda and cat_ids.shape[1]==605 and cat_ids.shape[0]>=2)
+        fn=self._compiled_encoder if use_compiled else self._encode_tokens_and_value
         h,team_value=fn(cat_ids,cont_feats,valid_mask,compute_value)
         self._team_value=team_value
         return h

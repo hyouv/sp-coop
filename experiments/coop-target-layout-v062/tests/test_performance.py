@@ -231,7 +231,8 @@ class PerformanceChecks(unittest.TestCase):
         self.assertGreater(cos,0.995)
         self.assertLess(float((vc.float()-ve.float()).abs().max()),2e-2)
 
-        # Verify dynamic batch size B=8, compute_value=False, and overflow inventory n=122
+        self.assertGreaterEqual(torch._dynamo.config.cache_size_limit,32)
+        # Verify dynamic batch size B=8, compute_value=False, and eager fallbacks (B=1, n=122)
         c8=torch.randint(0,5,(8,605,12),dtype=torch.int16,device='cuda')
         f8=torch.randn(8,605,28,device='cuda')
         v8=torch.ones(8,605,dtype=torch.bool,device='cuda')
@@ -240,6 +241,10 @@ class PerformanceChecks(unittest.TestCase):
             h_nv=model.encode_tokens(c8,f8,v8,compute_value=False)
             self.assertIsNone(model._team_value)
             self.assertEqual(h_nv.shape,(8,121,model.cfg.d_model))
+            h1=model.encode_tokens(c8[:1],f8[:1],v8[:1],compute_value=True)
+            v1_pred=model.predict_values(h1[:,1])
+            self.assertEqual(h1.shape,(1,121,model.cfg.d_model))
+            self.assertEqual(v1_pred.shape,(1,))
             c122=torch.randint(0,5,(4,5*122,12),dtype=torch.int16,device='cuda')
             f122=torch.randn(4,5*122,28,device='cuda')
             v122=torch.ones(4,5*122,dtype=torch.bool,device='cuda')
