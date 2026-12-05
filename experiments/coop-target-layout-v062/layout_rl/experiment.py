@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import shutil
 import socket
+import threading
 import time
 from itertools import count
 import numpy as np
@@ -62,6 +63,10 @@ def validate_config(cfg):
         if not 0<=cfg.get('plateau_baseline_score',-1)<=1:raise ValueError('plateau_baseline_score')
     if cfg.get('continue_until_stopped') and cfg.get('run_until_plateau'):raise ValueError('Conflicting stopping policies')
     if cfg.get('skip_failed_rooms') and cfg.get('policy_backend')!='gpu_async':raise ValueError('Room recovery requires GPU async collector')
+    if 'one_step_lag' in cfg and not isinstance(cfg['one_step_lag'],bool):raise ValueError('one_step_lag')
+    if cfg.get('one_step_lag') and cfg.get('policy_backend')!='gpu_async':raise ValueError('one_step_lag requires GPU async collector')
+    if 'max_queued_episodes' in cfg and cfg['max_queued_episodes'] is not None:
+        if not isinstance(cfg['max_queued_episodes'],int) or cfg['max_queued_episodes']<1:raise ValueError('max_queued_episodes')
     expected=dict(prep_decision=-.0002,round_progress=.03,forced_prep=-.1,victory=1.5,failure=-1.5,hidden_clear=.25,round_discount=.97,round_gae_lambda=.95)
     if cfg.get('ppo_recipe')=='repository-normal-v1':
         expected=dict(prep_decision=-.0005,round_progress=.04,forced_prep=-.25,repeat_state=-.015,
@@ -107,6 +112,50 @@ def source_snapshot(output):
         hashes[str(rel)]=digest(dest)
     return hashes
 
+
+def build_inference_model(model,cfg,device):
+    from .performance import configure_performance
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()] if str(device).startswith('cuda') else []):
+        inference_model=TargetPolicy(get_catalog(DATA),model.cfg).to(device)
+    inference_model.load_state_dict(model.state_dict(),strict=True)
+    configure_performance(inference_model,cfg)
+    inference_model.requires_grad_(False);inference_model.eval()
+    return inference_model
+
+
+def warmup_compiled_models(model,inference_model,bc_reference,cfg,device):
+    from stronghold_rl.model import amp_autocast
+    if not str(device).startswith('cuda') or not cfg.get('performance',{}).get('compile_encoder'):return
+    bf16=bool(cfg.get('bf16',False))
+    for n_tok in (121,133):
+        c_w=torch.zeros(32,5*n_tok,12,dtype=torch.int16,device=device)
+        f_w=torch.zeros(32,5*n_tok,28,dtype=torch.float32,device=device)
+        v_w=torch.ones(32,5*n_tok,dtype=torch.bool,device=device)
+        if inference_model is not None:
+            inference_model.eval()
+            with torch.inference_mode(),amp_autocast(device,bf16):
+                _ = inference_model.encode_tokens(c_w,f_w,v_w,compute_value=True)
+        if bc_reference is not None:
+            bc_reference.eval()
+            with torch.no_grad(),amp_autocast(device,bf16):
+                _ = bc_reference.encode_tokens(c_w,f_w,v_w,compute_value=False)
+        model.train();model.zero_grad(set_to_none=True)
+        with amp_autocast(device,bf16):
+            h_w=model.encode_tokens(c_w,f_w,v_w,compute_value=True)
+            val_w=model.predict_values(h_w[:,1])
+        (h_w.sum()+val_w.sum()).backward()
+        model.zero_grad(set_to_none=True)
+    torch.cuda.synchronize()
+
+
+def _iter_lag_cases(cfg,first):
+    rng=np.random.default_rng(cfg['seed']+first*1000003)
+    idx=0
+    while True:
+        mode=str(rng.choice(cfg['train_modes'],p=cfg['train_probabilities']))
+        yield dict(mode=mode,seed=cfg['train_seed_base']+first*100000+idx,split='train',update=first+idx//cfg['episodes_per_update'])
+        idx+=1
+
 def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=None):
     provenance=source_check();output=Path(output).resolve();checkpoint=Path(checkpoint).resolve()
     if resume:
@@ -116,7 +165,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     oldcfg=payload['training_config']
     # Runtime concurrency and the final update bound may change; optimization semantics may not.
     mutable={'workers','min_batch','batch_ms','updates'}
-    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance'}
+    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','one_step_lag','max_queued_episodes'}
     if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
     if fork and resume:raise ValueError('Fork and resume are mutually exclusive')
     if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
@@ -161,10 +210,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
         with (output/'config_history.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(json.loads((output/'config.json').read_text(encoding='utf-8')))+'\n')
     atomic_json(output/'config.json',dict(training=cfg,pid=os.getpid(),host=socket.gethostname(),device=device,
         python=os.sys.version,torch=torch.__version__,started_at=time.time(),checkpoint=str(checkpoint),provenance=provenance))
+    progress_lock=threading.Lock()
     def progress(data):
-        data=dict(data,pid=os.getpid(),time=time.time());atomic_json(output/'status.json',data)
-        with (output/'events.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(data)+'\n')
-        emit(data)
+        with progress_lock:
+            data=dict(data,pid=os.getpid(),time=time.time());atomic_json(output/'status.json',data)
+            with (output/'events.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(data)+'\n')
+            emit(data)
     def result(data):
         with (output/'results.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(data)+'\n')
     def room_error(data):
@@ -249,61 +300,90 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
             if selection:
                 atomic_json(output/'selection-state.json',selection)
                 stopped_for_plateau=selection['stop']
-            numbers=count(first) if (cfg.get('run_until_plateau') or cfg.get('continue_until_stopped')) else range(first,cfg['updates']+1)
-            for number in numbers:
-                if stopped_for_plateau:break
-                if (output/'stop.request').exists():
-                    progress(dict(phase='stopped_at_update_boundary',update=number-1));return
-                update_cfg=cfg
-                if repository_recipe:
-                    from .repository_ppo import configure_update,reweight_rooms
-                    update_cfg=configure_update(model,optimizer,cfg,number)
-                monitored=number<=cfg.get('early_monitor_updates',0)
-                if cfg.get('credit_assignment'):
-                    from .training_checks import memory_check,result_diagnostics,parameter_sample,parameter_changes,critic_check
-                    memory_check(cfg)
-                before_parameters=parameter_sample(model) if monitored else None
-                rng=np.random.default_rng(cfg['seed']+number)
-                modes=rng.choice(cfg['train_modes'],size=cfg['episodes_per_update'],p=cfg['train_probabilities'])
-                cases=[dict(mode=str(m),seed=cfg['train_seed_base']+number*1000+i,split='train',update=number) for i,m in enumerate(modes)]
-                progress(dict(phase='collecting',update=number,stage=update_cfg.get('stage','full'),
-                    effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
-                if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats()
-                def collection_progress(x):
+            one_step_lag=bool(cfg.get('one_step_lag'))
+            inference_model=None
+            if one_step_lag:
+                inference_model=build_inference_model(model,cfg,device)
+                warmup_compiled_models(model,inference_model,bc_reference,cfg,device)
+                def lag_progress(x):
                     if cfg.get('credit_assignment'):x=dict(x,**memory_check(cfg))
-                    progress(dict(x,update=number,phase='collecting'))
-                episodes,room_results,rollout=pool.collect(model,cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,
-                    result_callback=result,progress_callback=collection_progress,**recovery)
-                if repository_recipe:reweight_rooms(episodes,room_results,cfg)
-                collection_memory=memory_check(cfg) if cfg.get('credit_assignment') else None
-                if cfg.get('credit_assignment'):rollout['diagnostics']=result_diagnostics(room_results,cfg)
-                progress(dict(phase='optimizing',update=number));start=time.perf_counter()
-                metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference)
-                if monitored:
-                    changes=parameter_changes(model,before_parameters)
-                    if update_cfg.get('critic_only') and any(changes[k]!=0 for k in ('actor','adapter','layout')):raise RuntimeError('Policy parameters changed during critic-only warmup')
-                    if not update_cfg.get('critic_only') and (metrics['grad_actor']<=0 or changes['actor']==0):raise RuntimeError('No actor learning detected in an early full update')
-                    metrics['early_checks']=dict(parameter_sample_max_delta=changes,critic_after=critic_check(model,episodes,update_cfg,device),
-                        collection_memory=collection_memory,after_update_memory=memory_check(cfg))
-                del episodes
-                metrics.update(update=number,optimizer_seconds=time.perf_counter()-start,rollout=rollout,
-                    peak_cuda_gb=torch.cuda.max_memory_allocated()/2**30 if device.startswith('cuda') else 0)
-                with (output/'updates.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(metrics)+'\n')
-                progress(dict(event='update',phase='updated',**metrics))
-                if (output/'last.pt').exists():shutil.copy2(output/'last.pt',output/'previous_update.pt')
-                needs_eval=number%cfg['eval_every']==0 or number in cfg.get('early_eval_updates',[]) or (not cfg.get('run_until_plateau') and number==cfg['updates'])
-                save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance,evaluation_pending=needs_eval)
-                if needs_eval:
-                    score=evaluate(pool,number)
-                    if best is None or score>best:
-                        best=score;save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                    save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                    save(output/f'update_{number:04d}.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                    selection=plateau_status(output,cfg)
-                    if selection:
-                        atomic_json(output/'selection-state.json',selection);stopped_for_plateau=selection['stop']
-                        progress(dict(event='selection',phase='evaluated',update=number,**selection))
-                last_number=number
+                    progress(dict(x,phase='collecting_async'))
+                pool.start_continuous(inference_model,_iter_lag_cases(cfg,first),version=first-1,temperature=1.,cap=cfg['prep_cap'],
+                    training=True,bf16=cfg['bf16'],device=device,skip_failed_rooms=bool(cfg.get('skip_failed_rooms')),
+                    result_callback=result,progress_callback=lag_progress,error_callback=room_error if cfg.get('skip_failed_rooms') else None,
+                    max_queued_episodes=cfg.get('max_queued_episodes'))
+            try:
+                numbers=count(first) if (cfg.get('run_until_plateau') or cfg.get('continue_until_stopped')) else range(first,cfg['updates']+1)
+                for number in numbers:
+                    if stopped_for_plateau:break
+                    if (output/'stop.request').exists():
+                        progress(dict(phase='stopped_at_update_boundary',update=number-1));return
+                    update_cfg=cfg
+                    if repository_recipe:
+                        from .repository_ppo import configure_update,reweight_rooms
+                        update_cfg=configure_update(model,optimizer,cfg,number)
+                    monitored=number<=cfg.get('early_monitor_updates',0)
+                    if cfg.get('credit_assignment'):
+                        from .training_checks import memory_check,result_diagnostics,parameter_sample,parameter_changes,critic_check
+                        memory_check(cfg)
+                    before_parameters=parameter_sample(model) if monitored else None
+                    progress(dict(phase='collecting',update=number,stage=update_cfg.get('stage','full'),
+                        effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
+                    if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats()
+                    if one_step_lag:
+                        episodes,room_results,rollout=pool.take_batch(cfg['episodes_per_update'],target_version=number-1)
+                    else:
+                        rng=np.random.default_rng(cfg['seed']+number)
+                        modes=rng.choice(cfg['train_modes'],size=cfg['episodes_per_update'],p=cfg['train_probabilities'])
+                        cases=[dict(mode=str(m),seed=cfg['train_seed_base']+number*1000+i,split='train',update=number) for i,m in enumerate(modes)]
+                        def collection_progress(x):
+                            if cfg.get('credit_assignment'):x=dict(x,**memory_check(cfg))
+                            progress(dict(x,update=number,phase='collecting'))
+                        episodes,room_results,rollout=pool.collect(model,cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,
+                            result_callback=result,progress_callback=collection_progress,**recovery)
+                    if repository_recipe:reweight_rooms(episodes,room_results,cfg)
+                    collection_memory=memory_check(cfg) if cfg.get('credit_assignment') else None
+                    if cfg.get('credit_assignment'):rollout['diagnostics']=result_diagnostics(room_results,cfg)
+                    progress(dict(phase='optimizing',update=number));start=time.perf_counter()
+                    metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference)
+                    if one_step_lag:
+                        metrics['weight_sync_ms']=pool.sync_weights(model,number,device=device)
+                    if monitored:
+                        changes=parameter_changes(model,before_parameters)
+                        if update_cfg.get('critic_only') and any(changes[k]!=0 for k in ('actor','adapter','layout')):raise RuntimeError('Policy parameters changed during critic-only warmup')
+                        if not update_cfg.get('critic_only') and (metrics['grad_actor']<=0 or changes['actor']==0):raise RuntimeError('No actor learning detected in an early full update')
+                        metrics['early_checks']=dict(parameter_sample_max_delta=changes,critic_after=critic_check(model,episodes,update_cfg,device),
+                            collection_memory=collection_memory,after_update_memory=memory_check(cfg))
+                    del episodes
+                    metrics.update(update=number,optimizer_seconds=time.perf_counter()-start,rollout=rollout,
+                        peak_cuda_gb=torch.cuda.max_memory_allocated()/2**30 if device.startswith('cuda') else 0)
+                    with (output/'updates.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(metrics)+'\n')
+                    progress(dict(event='update',phase='updated',**metrics))
+                    if (output/'last.pt').exists():shutil.copy2(output/'last.pt',output/'previous_update.pt')
+                    needs_eval=number%cfg['eval_every']==0 or number in cfg.get('early_eval_updates',[]) or (not cfg.get('run_until_plateau') and number==cfg['updates'])
+                    save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance,evaluation_pending=needs_eval)
+                    if needs_eval:
+                        if one_step_lag:
+                            pool.pause_continuous()
+                            try:
+                                eval_workers=min(cfg['workers'],len(cfg['eval_modes'])*cfg['eval_episodes_per_mode'])
+                                with Pool(eval_workers,team=True,min_batch=min(cfg['min_batch'],eval_workers),batch_ms=cfg['batch_ms'],trace_dir=output/'layout_actions') as eval_pool:
+                                    score=evaluate(eval_pool,number)
+                            finally:
+                                pool.resume_continuous()
+                        else:
+                            score=evaluate(pool,number)
+                        if best is None or score>best:
+                            best=score;save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        save(output/f'update_{number:04d}.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        selection=plateau_status(output,cfg)
+                        if selection:
+                            atomic_json(output/'selection-state.json',selection);stopped_for_plateau=selection['stop']
+                            progress(dict(event='selection',phase='evaluated',update=number,**selection))
+                    last_number=number
+            finally:
+                if one_step_lag:pool.stop_continuous()
         progress(dict(phase='completed_plateau' if stopped_for_plateau else 'completed_paused',update=last_number,best_score=best))
     except BaseException as e:
         progress(dict(phase='failed_paused',error=repr(e),resume_from='last completed checkpoint only'));raise
