@@ -17,7 +17,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from stronghold_sim import RoomClient, WorkerError
+from stronghold_sim import WorkerError
+from .timed_client import TimedRoomClient as RoomClient
 from stronghold_rl.catalog import get_catalog
 from .observation import encode_observation,pack_observations
 from .runtime import ROOT, WORKER, DATA
@@ -46,7 +47,7 @@ def actor_worker(slot, conn, worker_priority, battle_audit, trace_dir):
     catalog = get_catalog(DATA)
     room = None
     try:
-        room = RoomClient(worker_script=WORKER,
+        room = RoomClient(worker_script=WORKER,timeout_log_dir=trace_dir,timeout_worker=slot,
                           below_normal_priority=worker_priority=='below-normal')
         conn.send(('ready', slot, os.getpid(), room.process.pid))
         while True:
@@ -170,7 +171,7 @@ def actor_worker(slot, conn, worker_priority, battle_audit, trace_dir):
                 # A JS failure invalidates the whole room, not the other actors.
                 error=traceback.format_exc();failed_pid=room.process.pid
                 room.close();room=None
-                room=RoomClient(worker_script=WORKER,
+                room=RoomClient(worker_script=WORKER,timeout_log_dir=trace_dir,timeout_worker=slot,
                                 below_normal_priority=worker_priority=='below-normal')
                 conn.send(('room_error',slot,dict(case=case,error=error,
                     failed_node_pid=failed_pid,replacement_node_pid=room.process.pid,
