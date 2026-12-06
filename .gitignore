@@ -8,6 +8,8 @@ __pycache__/
 **/runs/
 **/checkpoints/
 **/reports/
+**/initial/
+**/datasets/
 **/layout_actions/
 **/source_snapshot/
 coop_local/experiment.json
