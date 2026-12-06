@@ -75,6 +75,7 @@ def validate_config(cfg):
         if cfg['run_until_plateau'] or cfg['evaluation_temperature']!=0:raise ValueError('Repository recipe requires finite training and greedy evaluation')
         for key in ('actor_lr_end','critic_warmup_lr','critic_lr_min','critic_lr_mult','reference_coefficient'):
             if not np.isfinite(cfg[key]) or cfg[key]<=0:raise ValueError(key)
+        if cfg.get('layout_lr_mult') is not None and (not np.isfinite(cfg['layout_lr_mult']) or cfg['layout_lr_mult']<=0):raise ValueError('layout_lr_mult')
     elif cfg.get('ppo_recipe') is not None:raise ValueError('Unknown PPO recipe')
     if cfg['reward']!=expected:raise ValueError('Reward changes require an explicit collector/GAE implementation change')
     if cfg.get('credit_assignment'):
@@ -116,7 +117,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     oldcfg=payload['training_config']
     # Runtime concurrency and the final update bound may change; optimization semantics may not.
     mutable={'workers','min_batch','batch_ms','updates'}
-    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','learning_rates','actor_lr_end','critic_lr_min','critic_warmup_lr','critic_lr_mult'}
+    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','learning_rates','actor_lr_end','critic_lr_min','critic_warmup_lr','critic_lr_mult','layout_lr_mult'}
     if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
     if fork and resume:raise ValueError('Fork and resume are mutually exclusive')
     if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
