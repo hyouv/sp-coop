@@ -12,11 +12,10 @@ from stronghold_rl.model import PolicyConfig, amp_autocast
 STASH=144
 DIRS=('RIGHT','UP','LEFT','DOWN')
 
-def can_match(rows,used):
-    """Bipartite assignment feasibility over engine-supplied legal tile masks.
-
-    This solves occupancy only; it contains no terrain or game-rule implementation.
-    """
+def can_deploy_at_least(rows,used,need):
+    """Exact bipartite feasibility for deploying at least `need` remaining operators."""
+    if need<=0:return True
+    if need>len(rows):return False
     owners={}
     def visit(i,seen):
         for tile,legal in enumerate(rows[i]):
@@ -24,7 +23,20 @@ def can_match(rows,used):
             seen.add(tile)
             if tile not in owners or visit(owners[tile],seen):owners[tile]=i;return True
         return False
-    return all(visit(i,set()) for i in range(len(rows)))
+    matched=0
+    for i in range(len(rows)):
+        if len(rows)-i+matched<need:return False
+        if visit(i,set()):
+            matched+=1
+            if matched>=need:return True
+    return matched>=need
+
+def can_match(rows,used):
+    """Bipartite assignment feasibility over engine-supplied legal tile masks.
+
+    This solves occupancy only; it contains no terrain or game-rule implementation.
+    """
+    return can_deploy_at_least(rows,used,len(rows))
 
 def expand_spec(spec,catalog):
     rows=[]
@@ -39,17 +51,26 @@ def expand_spec(spec,catalog):
 def choice_mask(row,spec,used,operator_choices):
     mask=np.zeros(145,bool)
     if row['kind']==0:
-        i=row['op'];remaining=[o['tiles'] for o in spec['operators'][i+1:]]
-        for tile,legal in enumerate(spec['operators'][i]['tiles']):
-            if legal and tile not in used and can_match(remaining,used|{tile}):mask[tile*4:tile*4+4]=True
-        if not mask.any():raise RuntimeError('Engine operator masks have no complete unique assignment')
+        i=row['op'];total=len(spec['operators']);remaining=[o['tiles'] for o in spec['operators'][i+1:]]
+        max_deploy=min(spec.get('deployCap',total),total)
+        max_stash=spec.get('maxStash',total)
+        min_deploy=max(0,total-max_stash)
+        deployed=sum(1 for c in operator_choices if c!=STASH)
+        stashed=len(operator_choices)-deployed
+        if deployed<max_deploy:
+            for tile,legal in enumerate(spec['operators'][i]['tiles']):
+                if legal and tile not in used and can_deploy_at_least(remaining,used|{tile},max(0,min_deploy-(deployed+1))):
+                    mask[tile*4:tile*4+4]=True
+        if stashed<max_stash and can_deploy_at_least(remaining,used,max(0,min_deploy-deployed)):
+            mask[STASH]=True
+        if not mask.any():raise RuntimeError('Engine operator masks have no valid roster/placement assignment')
     else:
         g=row['group'];owner_choice=operator_choices[g['ownerIndex']]
-        legal=g['legal'][owner_choice]
-        for tile,allowed in enumerate(legal):
-            if allowed and tile not in used:mask[tile*4:tile*4+4]=True
-        # The target may leave a summon in storage, including a formerly deployed
-        # one. Actual withdrawal capacity is still enforced by the original engine.
+        if owner_choice!=STASH:
+            legal=g['legal'][owner_choice]
+            for tile,allowed in enumerate(legal):
+                if allowed and tile not in used:mask[tile*4:tile*4+4]=True
+        # Stashed owners and stashed summons map to STASH.
         mask[STASH]=True
     return mask
 

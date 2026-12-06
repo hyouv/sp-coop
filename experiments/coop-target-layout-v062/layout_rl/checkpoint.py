@@ -16,7 +16,7 @@ def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pendi
     path=Path(path)
     payload=dict(schema=SCHEMA,config=model.cfg.to_dict(),state_dict=model.state_dict(),optimizer=optimizer.state_dict(),
         training_config=cfg,extra=dict(update=update,best_score=best,initialization=cfg['initialization'],evaluation_pending=evaluation_pending),rng=rng_state(),
-        observation_schema='five-variable-inventory-views+layout_flag/2',action_schema='economy19+joint_target145/1',
+        observation_schema='five-variable-inventory-views+layout_flag/2',action_schema='economy19+joint_roster_layout145/2',
         provenance=provenance or {})
     temp=path.with_suffix('.tmp')
     torch.save(payload,temp)
@@ -25,7 +25,7 @@ def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pendi
 def load(path,catalog,device='cuda',restore_rng=False):
     payload=torch.load(path,map_location='cpu',weights_only=False)
     if payload.get('schema')!=SCHEMA:raise ValueError('Only new target-layout checkpoints are compatible; old PPO resume is forbidden')
-    if payload.get('action_schema')!='economy19+joint_target145/1':raise ValueError('Action schema mismatch')
+    if payload.get('action_schema')!='economy19+joint_roster_layout145/2':raise ValueError('Action schema mismatch')
     if payload.get('observation_schema')!='five-variable-inventory-views+layout_flag/2':raise ValueError('Observation schema mismatch')
     model=TargetPolicy(catalog,PolicyConfig.from_dict(payload['config'])).to(device)
     model.load_state_dict(payload['state_dict'],strict=True)

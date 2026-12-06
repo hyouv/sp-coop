@@ -148,7 +148,7 @@ export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrde
   const supported=new Set(['g.ready','g.buy','g.sell','g.refresh','g.freeze','g.levelUp','g.move','g.equip','g.destroy','g.reward','g.command','g.commandChoice','g.choice','g.bondGroup','g.infoReady','g.band','g.bandSkip','g.diyBring']);
   function snapshot(ps) {
     const pub=match.publicView(),own=fullOwn(ps),phase=match.phase;
-    const actions=actionsFor(match,ps,pub,own).filter(a=>supported.has(a.t)&&!(a.t==='g.move'&&ps.find(a.uid)?.area==='board'&&a.to?.area==='board'));
+    const actions=actionsFor(match,ps,pub,own).filter(a=>supported.has(a.t)&&!(a.t==='g.move'&&ps.find(a.uid)?.area!=='temp'));
     detail=null;if(phase==='PREP'||phase==='SP_DRAFT')match.unitStats(ps,transaction);
     const cp=compactPub(pub);
     Object.assign(cp,{players:pub.players,bossPairs:pub.bossPairs,teamLp:pub.teamLp,draft:pub.draft?{order:pub.draft.order,turn:pub.draft.turn,picks:pub.draft.picks,skipsLeft:pub.draft.skipsLeft}:null});
@@ -163,8 +163,7 @@ export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrde
       const loc=action.t==='g.move'?ps.find(action.uid):null;
       const isReady=action.t==='g.ready'&&action.ready;
       const ready=match.phase==='PREP'&&ps.privateView().canReady;
-      const geometry=action.t==='g.move'&&((loc?.area==='board'&&action.to?.area==='board')||
-        (loc?.piece.kind==='token'&&(ready||pendingLayout.has(ps.playerId))));
+      const geometry=action.t==='g.move'&&loc?.area!=='temp';
       let row=null,layout=null,candidate=null,unmatched=null;
       if(geometry) {
         if(!pendingLayout.has(ps.playerId)&&ready) {
@@ -239,7 +238,7 @@ export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrde
     const provenance = turnOrder === 'interleaved' ? { turnOrder } : {};
     write({
       kind: 'target_layout_reference_expert',
-      schema: 'bot-layout-demonstration/2',
+      schema: 'bot-layout-demonstration/3',
       teacher: 'pinned-original-bot.js',
       observation_schema:'five-variable-inventory-views/2',
       source,

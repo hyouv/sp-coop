@@ -65,7 +65,7 @@ def validate(model,paths,indices,stream,workers):
     return metrics.result()
 
 
-def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False):
+def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config=None):
     report=json.loads((dataset/'encoding-report.json').read_text());shards=report['shards'];paths=[r['path'] for r in shards]
     if len(shards)!=600:raise ValueError('Expected 600 teacher rooms')
     for shard in shards:
@@ -145,7 +145,7 @@ def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False):
             provenance=best['provenance'];provenance['bc_origin'].update(completed=True,epochs=epochs,selected_epoch=best_epoch,
                 optimizer_steps=steps,sample_presentations=seen,elapsed=time.time()-start)
             final_cfg=dict(ppo_cfg,reference_checkpoint=str((output/'best.pt').relative_to(ROOT)).replace('\\','/'),reference_sha256=digest(output/'best.pt'))
-            validate_config(final_cfg);atomic_json(ROOT/'config/ppo-coop-seat-bc10.json',final_cfg)
+            validate_config(final_cfg);atomic_json(Path(export_config) if export_config else ROOT/'config/ppo-coop-seat-bc10.json',final_cfg)
             fresh,_=make_optimizer(model,final_cfg);save(output/'ppo-init.pt',model,fresh,final_cfg,0,None,provenance=provenance)
             check,newopt,_,p=load(output/'ppo-init.pt',catalog,'cpu')
             if newopt.state or p['extra']['update']!=0:raise AssertionError('PPO optimizer was not reset')
@@ -157,10 +157,17 @@ def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--output',type=Path,required=True);parser.add_argument('--resume',action='store_true')
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--dataset',type=Path,default=ROOT/'datasets/bot600_full_inventory_20261203')
+    parser.add_argument('--config',type=Path,default=ROOT/'config/ppo-coop-seat.json')
+    parser.add_argument('--export-config',type=Path,default=ROOT/'config/ppo-coop-seat-bc10.json')
+    parser.add_argument('--epochs',type=int,default=10)
+    parser.add_argument('--workers',type=int,default=16)
+    parser.add_argument('--resume',action='store_true')
     args=parser.parse_args();configure(20261204)
-    cfg=json.loads((ROOT/'config/ppo-coop-seat.json').read_text());validate_config(cfg)
-    train(ROOT/'datasets/bot600_full_inventory_20261203',args.output.resolve(),cfg,10,16,args.resume)
+    cfg=json.loads(args.config.read_text());validate_config(cfg)
+    train(args.dataset,args.output.resolve(),cfg,args.epochs,args.workers,args.resume,export_config=args.export_config)
 
 
 if __name__=='__main__':main()

@@ -52,3 +52,42 @@ test('two blocked targets are recorded; fallback retains actual board and is nev
   assert.equal(s.layoutStats.blocked,2);assert.equal(s.layoutStats.complete,0);assert.equal(s.layoutStats.fallbacks,1);
   assert.equal(currentTargets(p).summons.length,summonCount);assert.equal(s.collected,0);
 });
+
+test('PREP masks all non-temp g.move while keeping temp moves, and layout deploys from hand and stashes from board',t=>{
+  const s=new LayoutSession({headless:false});t.after(()=>s.dispose());
+  let f=s.reset(81000001,'mode_multi_hard',0,true);
+  for(let i=0;f.phase!=='PREP'&&i<80;i++)f=s.step({decision_id:f.decision_id,policy_version:0,action_key:0});
+  const p=s.match.order[f.seat];
+  const boardOp=p.newPiece('chess','chess_char_1_19_a');p.stow(boardOp);
+  const [r0,c0]=[...p.deployMap().keys()].map(parseKey).find(([r,c])=>!p.board.has(`${r},${c}`)&&p._legal(boardOp,r,c));
+  assert.equal(s.match.handle(p.playerId,{t:'g.move',uid:boardOp.uid,to:{area:'board',row:r0,col:c0},dir:'RIGHT'}).ok,true);
+  const handOp=p.newPiece('chess','chess_char_1_19_b');p.stow(handOp);
+  const tempPiece=p.newPiece('chess','chess_char_1_19_a');p._putTemp(0,tempPiece);
+  f=s._next();
+  assert.ok(!s.frame.actions.some(a=>a.t==='g.move'&&p.find(a.uid)?.area!=='temp'));
+  const tempMoveIdx=s.frame.actions.findIndex(a=>a.t==='g.move'&&a.uid===tempPiece.uid);
+  assert.ok(tempMoveIdx>=0);
+  f=s.step({decision_id:f.decision_id,policy_version:0,action_key:tempMoveIdx});
+  while(f.seat!==p.seat&&!f.terminal) {
+    const rIdx=s.frame.actions.findIndex(a=>a.t==='g.ready');
+    if(rIdx>=0){ const m=s.step({decision_id:f.decision_id,policy_version:0,action_key:rIdx}); f=s.layout({decision_id:m.decision_id,policy_version:0,...currentTargets(s.match.order[m.seat])}); }
+    else f=s.step({decision_id:f.decision_id,policy_version:0,action_key:0});
+  }
+  const readyIdx=s.frame.actions.findIndex(a=>a.t==='g.ready');assert.ok(readyIdx>=0);
+  const macro=s.step({decision_id:f.decision_id,policy_version:0,action_key:readyIdx});
+  const spec=macro.layout_spec;
+  assert.equal(spec.schema,'layout-mask/2');
+  const bSpec=spec.operators.find(o=>o.uid===boardOp.uid);
+  const hSpec=spec.operators.find(o=>o.uid===handOp.uid);
+  assert.ok(bSpec&&bSpec.source>=12&&bSpec.source<48);
+  assert.ok(hSpec&&hSpec.source>=48&&hSpec.source<58);
+  assert.equal(spec.deployCap,p.deployCap);
+  assert.ok(spec.maxStash>=1);
+  const cellIdx=hSpec.tiles.findIndex((ok,idx)=>ok&&idx!==(r0-9)*9+(c0-2));
+  const hr=9+Math.floor(cellIdx/9),hc=2+cellIdx%9;
+  const after=s.layout({decision_id:macro.decision_id,policy_version:0,operators:[{uid:handOp.uid,row:hr,col:hc,dir:'LEFT'}],summons:[]});
+  assert.equal(after.layout_execution.status,'complete');
+  assert.equal(s.layoutStats.complete,4);
+  assert.equal(p.find(handOp.uid)?.area,'board');
+  assert.equal(p.find(boardOp.uid)?.area,'hand');
+});

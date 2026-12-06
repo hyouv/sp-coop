@@ -44,7 +44,7 @@ export function stateFingerprint(match, ps) {
 }
 
 export function makePlan(match, ps, operators, summons=[]) {
-  return {schema:'target-layout/1', playerId:ps.playerId, round:match.round,
+  return {schema:'target-layout/2', playerId:ps.playerId, round:match.round,
     basedOn:stateFingerprint(match, ps), operators:structuredClone(operators), summons:structuredClone(summons)};
 }
 
@@ -58,33 +58,56 @@ export function currentTargets(ps) {
   return {operators:operators.sort((a,b)=>a.uid-b.uid),summons};
 }
 
+function expectedStock(ps, planOperators) {
+  const counts={};
+  for (const {piece:p} of locations(ps)) {
+    if (p.kind==='token' && planOperators.some(o=>o.uid===p.ownerUid)) counts[group(p)]=(counts[group(p)]||0)+(p.count||1);
+  }
+  for (const t of planOperators) {
+    const loc=ps.find(t.uid);
+    if (loc?.area!=='hand') continue;
+    const rec=ps.gd.chess(loc.piece.id);
+    if (!rec || ps.fieldsStandIn(rec)) continue;
+    for (const {tokenId,count} of ps.gd.placeableTokens(loc.piece.id, ps.loadoutFor(rec))) {
+      const k=`${t.uid}:${tokenId}`;
+      if (!(k in counts)) counts[k]=count;
+    }
+  }
+  return counts;
+}
+
 export function validatePlan(match, ps, plan) {
-  if (plan?.schema!=='target-layout/1' || plan.playerId!==ps.playerId || plan.round!==match.round) return 'WRONG_PLAN_SCOPE';
+  if (plan?.schema!=='target-layout/2' || plan.playerId!==ps.playerId || plan.round!==match.round) return 'WRONG_PLAN_SCOPE';
   if (match.phase!=='PREP' || !ps.alive || ps.ready) return 'NOT_EDITABLE_PREP';
   if (plan.basedOn!==stateFingerprint(match,ps)) return 'STALE_PLAN';
   if (!Array.isArray(plan.operators) || !Array.isArray(plan.summons)) return 'BAD_SCHEMA';
   if (plan.operators.some(p=>!p || !Number.isSafeInteger(p.uid)) ||
       plan.summons.some(p=>!p || !Number.isSafeInteger(p.ownerUid) || typeof p.tokenId!=='string')) return 'BAD_SCHEMA';
-  const onBoard=[...ps.board.values()].filter(p=>p.kind==='chess');
+  const allChess=[...ps.board.values(), ...ps.hand.filter(Boolean)].filter(p=>p.kind==='chess');
+  const byUid=new Map(allChess.map(p=>[p.uid,p]));
   const ids=plan.operators.map(p=>p.uid);
-  if (new Set(ids).size!==ids.length || canonical([...ids].sort((a,b)=>a-b))!==canonical(onBoard.map(p=>p.uid).sort((a,b)=>a-b))) return 'ROSTER_CHANGED';
-  const occupied=new Set(), available=stock(ps), wanted={};
+  if (new Set(ids).size!==ids.length || ids.some(id=>!byUid.has(id))) return 'ROSTER_CHANGED';
+  if (plan.operators.length>ps.deployCap) return 'DEPLOY_CAP_EXCEEDED';
+  const nonChessInHand=ps.hand.filter(p=>p && p.kind!=='chess').length;
+  if (allChess.length-plan.operators.length>ps.hand.length-nonChessInHand) return 'HAND_FULL';
+  const occupied=new Set(), available=expectedStock(ps, plan.operators), wanted={};
   for (const t of [...plan.operators,...plan.summons]) {
     if (!inField(t.row,t.col) || !directions.has(t.dir)) return 'BAD_COORDINATE_OR_DIRECTION';
     const k=targetKey(t); if (occupied.has(k)) return 'DUPLICATE_TARGET'; occupied.add(k);
   }
   for (const t of plan.operators) {
-    const p=ps.find(t.uid)?.piece;
+    const p=byUid.get(t.uid);
     if (!p || !ps._legal(p,t.row,t.col)) return 'ILLEGAL_OPERATOR_TILE';
   }
   for (const t of plan.summons) {
     const owner=plan.operators.find(p=>p.uid===t.ownerUid);
-    const instance=locations(ps).find(x=>x.piece.kind==='token' && group(x.piece)===group(t))?.piece;
-    if (!owner || !instance) return 'MISSING_SUMMON_OR_OWNER';
+    if (!owner) return 'MISSING_SUMMON_OR_OWNER';
     wanted[group(t)]=(wanted[group(t)]||0)+1;
     if (wanted[group(t)]>(available[group(t)]||0)) return 'INSUFFICIENT_SUMMONS';
+    const instance=locations(ps).find(x=>x.piece.kind==='token' && group(x.piece)===group(t))?.piece
+      || {kind:'token', id:t.tokenId, ownerUid:t.ownerUid, count:1};
     // Ask the original rule method using the owner's FINAL position and facing.
-    const ownerAfter={piece:ps.find(owner.uid).piece,key:targetKey(owner),dir:owner.dir};
+    const ownerAfter={piece:byUid.get(owner.uid),key:targetKey(owner),dir:owner.dir};
     if (!ps._legal(instance,t.row,t.col,ownerAfter)) return 'ILLEGAL_SUMMON_TARGET';
   }
   return null;
@@ -113,10 +136,51 @@ function placedSummons(ps,targets) {
 
 function nextMove(match,ps,plan,usedBuffers) {
   const legal=moves(match,ps);
+  const wantIds=new Set(plan.operators.map(t=>t.uid));
+  const unwanted=[...ps.board.values()].filter(p=>p.kind==='chess' && !wantIds.has(p.uid));
+  const toDeploy=plan.operators.filter(t=>ps.find(t.uid)?.area==='hand');
+  if (unwanted.length || toDeploy.length) {
+    if (unwanted.length) {
+      for (const u of unwanted) {
+        const a=legal.find(a=>a.uid===u.uid && a.to?.area==='hand' && ps.hand[a.to.idx]==null);
+        if (a) return {action:a,reason:'withdraw_unwanted'};
+      }
+    }
+    if (toDeploy.length && ps.deployCount<ps.deployCap) {
+      for (const t of toDeploy) {
+        const a=legal.find(a=>a.uid===t.uid && matchesAction(a,t) && !ps.board.has(targetKey(t)));
+        if (a) return {action:a,reason:'deploy_target'};
+      }
+      for (const t of toDeploy) {
+        const a=legal.find(a=>a.uid===t.uid && a.to?.area==='board' && !ps.board.has(tileKey(a.to.row,a.to.col)));
+        if (a) return {action:a,reason:'deploy_buffer'};
+      }
+    }
+    if (unwanted.length && toDeploy.length) {
+      const unwantedIds=new Set(unwanted.map(u=>u.uid));
+      for (const t of toDeploy) {
+        const a=legal.find(a=>a.uid===t.uid && matchesAction(a,t) && unwantedIds.has(ps.board.get(targetKey(t))?.uid));
+        if (a) return {action:a,reason:'swap_deploy_target'};
+      }
+      for (const t of toDeploy) {
+        const a=legal.find(a=>a.uid===t.uid && a.to?.area==='board' && unwantedIds.has(ps.board.get(tileKey(a.to.row,a.to.col))?.uid));
+        if (a) return {action:a,reason:'swap_deploy_unwanted'};
+      }
+      for (const u of unwanted) {
+        const a=legal.find(a=>a.uid===u.uid && a.to?.area==='hand' && wantIds.has(ps.hand[a.to.idx]?.uid));
+        if (a) return {action:a,reason:'swap_withdraw_unwanted'};
+      }
+    }
+    for (const p of ps.board.values()) if (p.kind==='token') {
+      const a=legal.find(a=>a.uid===p.uid && a.to?.area==='hand');
+      if (a) return {action:a,reason:'clear_dependent_summon'};
+    }
+  }
   const incomplete=plan.operators.filter(t=>!atTarget(ps.find(t.uid),t));
   if (incomplete.length) {
-    // Final destinations first. Swaps use the original engine and need no bench slot.
+    // Final destinations first (for board operators; hand operators wait for deploy above).
     for (const t of incomplete) {
+      if (ps.find(t.uid)?.area!=='board') continue;
       const a=legal.find(a=>a.uid===t.uid && matchesAction(a,t));
       if (a) return {action:a,reason:'operator_target'};
     }
@@ -167,6 +231,8 @@ function nextMove(match,ps,plan,usedBuffers) {
 }
 
 function complete(ps,plan) {
+  const want=new Set(plan.operators.map(t=>t.uid));
+  if ([...ps.board.values()].some(p=>p.kind==='chess' && !want.has(p.uid))) return false;
   if (plan.operators.some(t=>!atTarget(ps.find(t.uid),t))) return false;
   const {locked,missing}=placedSummons(ps,plan.summons);
   return !missing.length && [...ps.board.values()].every(p=>p.kind==='chess'||locked.has(p.uid));
@@ -178,11 +244,11 @@ export function executeLayout(match, ps, input, {maxSteps=128}={}) {
   const finish=(status,reason)=>({status,reason,steps:trace.length,trace,finalFingerprint:stateFingerprint(match,ps),actual:currentTargets(ps)});
   const invalid=validatePlan(match,ps,plan);
   if (invalid) return finish('invalid',invalid);
-  const identities=canonical(inventory(ps)), quantities=canonical(stock(ps));
+  const identities=canonical(inventory(ps));
   const seen=new Set(), buffers=new Set();
   for (let step=0;step<=maxSteps;step++) {
     if (match.round!==plan.round||match.phase!=='PREP'||!ps.alive||ps.ready) return finish('stale','PREP_CHANGED');
-    if (canonical(inventory(ps))!==identities || canonical(stock(ps))!==quantities) return finish('stale','INVENTORY_OR_IDENTITY_CHANGED');
+    if (canonical(inventory(ps))!==identities) return finish('stale','INVENTORY_OR_IDENTITY_CHANGED');
     if (complete(ps,plan)) return finish('complete',null);
     if (step===maxSteps) return finish('blocked','STEP_BUDGET');
     const state=stateFingerprint(match,ps);

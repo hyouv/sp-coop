@@ -9,15 +9,35 @@ const DIRS=['RIGHT','UP','LEFT','DOWN'];
 const cells=Array.from({length:36},(_,i)=>[9+Math.floor(i/9),2+i%9]);
 
 export function layoutSpec(match,ps) {
-  const operators=[...ps.board].filter(([,p])=>p.kind==='chess').sort((a,b)=>a[1].uid-b[1].uid)
-    .map(([key,p])=>({uid:p.uid,id:p.id,source:12+(parseKey(key)[0]-9)*9+parseKey(key)[1]-2,
-      tiles:cells.map(([r,c])=>Number(ps._legal(p,r,c)))}));
+  const operators=[];
+  for(const [key,p] of ps.board)if(p.kind==='chess') {
+    const [r,c]=parseKey(key);
+    operators.push({uid:p.uid,id:p.id,source:12+(r-9)*9+c-2,area:'board',
+      tiles:cells.map(([rr,cc])=>Number(ps._legal(p,rr,cc)))});
+  }
+  for(let idx=0;idx<ps.hand.length;idx++) {
+    const p=ps.hand[idx];
+    if(p?.kind==='chess') {
+      operators.push({uid:p.uid,id:p.id,source:48+idx,area:'hand',
+        tiles:cells.map(([rr,cc])=>Number(ps._legal(p,rr,cc)))});
+    }
+  }
+  operators.sort((a,b)=>a.uid-b.uid);
   const groups=new Map();
   for(const [area, pieces] of [['board',[...ps.board.values()]],['hand',ps.hand],['temp',ps.temp]]) {
     for(const p of pieces)if(p?.kind==='token'&&operators.some(o=>o.uid===p.ownerUid)) {
       const key=`${p.ownerUid}:${p.id}`;
       const g=groups.get(key)||{ownerUid:p.ownerUid,id:p.id,count:0,boardCount:0,piece:p};
       g.count+=p.count||1;if(area==='board')g.boardCount+=p.count||1;groups.set(key,g);
+    }
+  }
+  for(const o of operators)if(o.area==='hand') {
+    const owner=ps.find(o.uid).piece,rec=ps.gd.chess(o.id);
+    if(rec&&!ps.fieldsStandIn(rec)) {
+      for(const {tokenId,count} of ps.gd.placeableTokens(o.id,ps.loadoutFor(rec))) {
+        const key=`${o.uid}:${tokenId}`;
+        if(!groups.has(key))groups.set(key,{ownerUid:o.uid,id:tokenId,count,boardCount:0,piece:{kind:'token',id:tokenId,ownerUid:o.uid,count}});
+      }
     }
   }
   const summons=[...groups.values()].sort((a,b)=>a.ownerUid-b.ownerUid||a.id.localeCompare(b.id)).map(g=>{
@@ -27,9 +47,12 @@ export function layoutSpec(match,ps) {
       :Array(36).fill(0)));
     return {ownerUid:g.ownerUid,id:g.id,count:g.count,required:g.boardCount,ownerIndex,legal};
   });
+  const nonChessInHand=ps.hand.filter(p=>p&&p.kind!=='chess').length;
+  const maxStash=Math.max(0,ps.hand.length-nonChessInHand);
   const units=operators.length+summons.reduce((n,g)=>n+g.count,0);
   if(units>256)throw Error(`Unexpected layout cardinality ${units}`);
-  return {schema:'layout-mask/1',playerId:ps.playerId,round:match.round,basedOn:stateFingerprint(match,ps),operators,summons};
+  return {schema:'layout-mask/2',playerId:ps.playerId,round:match.round,basedOn:stateFingerprint(match,ps),
+    deployCap:ps.deployCap,maxStash,operators,summons};
 }
 
 export class LayoutSession extends RoomSession {
@@ -76,9 +99,8 @@ export class LayoutSession extends RoomSession {
     } else if(frame.phase==='PREP') {
       const keep=this.frame.actions.map((a,i)=>({a,i})).filter(({a})=>{
         if(a.t!=='g.move')return true;
-        const loc=ps.find(a.uid);
-        // Economy chooses roster and inventory; in-board positioning belongs to layout.
-        return !(loc?.area==='board'&&a.to?.area==='board');
+        // Economy chooses purchases and items; target layout chooses roster and positioning.
+        return ps.find(a.uid)?.area==='temp';
       });
       this.frame.actions=keep.map(x=>x.a);
       if(frame.cactions)frame.cactions=keep.map(x=>frame.cactions[x.i]);else frame.actions=this.frame.actions;
@@ -107,7 +129,7 @@ export class LayoutSession extends RoomSession {
   layout(msg) {
     this._validate(msg);if(!this.pending)throw Error('No pending target');
     const ps=this.match.order[this.frame.seat],scope=this.pending;
-    const plan={schema:'target-layout/1',playerId:scope.playerId,round:scope.round,basedOn:scope.basedOn,
+    const plan={schema:'target-layout/2',playerId:scope.playerId,round:scope.round,basedOn:scope.basedOn,
       operators:msg.operators,summons:msg.summons};
     const result=executeLayout(this.match,ps,plan);
     this.layoutStats.attempts++;this.layoutStats.engine_moves+=result.steps;

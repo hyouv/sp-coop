@@ -17,7 +17,7 @@ try {
   const economy=s._next();s.pending=layoutSpec(s.match,p);const layout=s._next();
   if(process.argv.includes('--execute')) {
     const chosen=JSON.parse(readFileSync(0,'utf8'));
-    const r=executeLayout(s.match,p,{schema:'target-layout/1',playerId:s.pending.playerId,round:s.pending.round,basedOn:s.pending.basedOn,...chosen});
+    const r=executeLayout(s.match,p,{schema:'target-layout/2',playerId:s.pending.playerId,round:s.pending.round,basedOn:s.pending.basedOn,...chosen});
     process.stdout.write(JSON.stringify(r));
   } else process.stdout.write(JSON.stringify({economy,layout}));
   if(s.collected!==0)throw Error('Fixture must not run a battle');

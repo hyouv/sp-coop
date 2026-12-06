@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from layout_rl.runtime import ROOT,DATA
-from layout_rl.model import TargetPolicy,PolicyConfig,can_match
+from layout_rl.model import TargetPolicy,PolicyConfig,can_match,can_deploy_at_least,choice_mask,STASH
 from layout_rl.ppo import evaluate_rows,make_optimizer,objective,advantages,update
 from layout_rl.checkpoint import save,load
 from stronghold_rl.catalog import get_catalog
@@ -93,6 +93,30 @@ class LearningChecks(unittest.TestCase):
         self.assertTrue(can_match([[1,1],[1,0]],set()))
         self.assertFalse(can_match([[1,0],[1,0]],set()))
         self.assertFalse(can_match([[1,0]],{0}))
+        self.assertTrue(can_deploy_at_least([[1,0],[1,0]],set(),1))
+        self.assertFalse(can_deploy_at_least([[1,0],[1,0]],set(),2))
+
+    def test_choice_mask_enforces_deploy_cap_max_stash_and_stashed_summon(self):
+        op0={'uid':1,'id':'a','source':12,'tiles':[1,1]+[0]*34}
+        op1={'uid':2,'id':'a','source':48,'tiles':[1,0]+[0]*34}
+        legal_tok=[0]*144*36
+        legal_tok[1]=1  # tile 1 allowed if owner is at choice 0 (tile 0, RIGHT)
+        spec={'deployCap':1,'maxStash':1,'operators':[op0,op1],
+              'summons':[{'ownerUid':1,'id':'tok','count':1,'required':0,'ownerIndex':0,'legal':[legal_tok[i*36:(i+1)*36] for i in range(144)]}]}
+        # op0 can either deploy to tile 0/1 OR stash (leaving op1 to deploy to tile 0).
+        m0=choice_mask({'kind':0,'op':0},spec,set(),[])
+        self.assertTrue(m0[0] and m0[4] and m0[STASH])
+        # If op0 already deployed (cap=1), op1 can ONLY STASH.
+        m1_after_deploy=choice_mask({'kind':0,'op':1},spec,{0},[0])
+        self.assertFalse(m1_after_deploy[:STASH].any());self.assertTrue(m1_after_deploy[STASH])
+        # If op0 stashed (maxStash=1), op1 CANNOT stash (must deploy to tile 0).
+        m1_after_stash=choice_mask({'kind':0,'op':1},spec,set(),[STASH])
+        self.assertTrue(m1_after_stash[0]);self.assertFalse(m1_after_stash[STASH])
+        # Summon of stashed owner MUST only allow STASH; deployed owner allows tile 1 + STASH.
+        ms_stashed=choice_mask({'kind':1,'group':spec['summons'][0]},spec,set(),[STASH,0])
+        self.assertFalse(ms_stashed[:STASH].any());self.assertTrue(ms_stashed[STASH])
+        ms_dep=choice_mask({'kind':1,'group':spec['summons'][0]},spec,{0},[0,STASH])
+        self.assertTrue(ms_dep[4] and ms_dep[STASH])
 
     def test_full_update_function_on_disposable_unit_model(self):
         rows,_=self.records();cfg=dict(self.cfg,minibatch=2,epochs=1)

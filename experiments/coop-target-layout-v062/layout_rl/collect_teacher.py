@@ -22,7 +22,7 @@ def inspect_raw(path):
             if first is None:first=json.loads(line)
             last=line
     terminal=json.loads(last)
-    if first.get('schema')!='bot-layout-demonstration/2' or first.get('seats')!=4 or not terminal.get('terminal'):raise ValueError(f'Incomplete teacher room: {path}')
+    if first.get('schema')!='bot-layout-demonstration/3' or first.get('seats')!=4 or not terminal.get('terminal'):raise ValueError(f'Incomplete teacher room: {path}')
     if terminal['examples']['unsupported']:raise ValueError(f"Unencodable teacher actions: {terminal['examples']['unsupported']}")
     return terminal
 def main():
@@ -61,7 +61,8 @@ def main():
     def job(c):
         name=f"{c['mode']}_{c['seed']}";started=time.time()
         with (d/'logs'/f'{name}.stdout').open('w',encoding='utf-8') as out,(d/'logs'/f'{name}.stderr').open('w',encoding='utf-8') as err:
-            proc=subprocess.Popen(['node',str(ROOT/'src/teacher_examples.mjs'),str(d/'raw'),c['mode'],str(c['seed'])],cwd=ROOT,stdout=out,stderr=err,creationflags=subprocess.CREATE_NO_WINDOW)
+            kw=dict(creationflags=subprocess.CREATE_NO_WINDOW) if hasattr(subprocess,'CREATE_NO_WINDOW') else {}
+            proc=subprocess.Popen([os.environ.get('STRONGHOLD_NODE','node'),str(ROOT/'src/teacher_examples.mjs'),str(d/'raw'),c['mode'],str(c['seed'])],cwd=ROOT,stdout=out,stderr=err,**kw)
             atomic(d/'logs'/f'{name}.process.json',dict(pid=proc.pid,started=started,case=c))
             rc=proc.wait()
         if rc:raise RuntimeError(f'Teacher failed: {name}; exit={rc}; see logs/{name}.stderr')

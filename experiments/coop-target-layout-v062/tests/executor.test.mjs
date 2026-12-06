@@ -165,3 +165,47 @@ test('same-name summoners retain distinct owner identities when their summons ex
   const r=executeLayout(f.match,f.ps,p);assert.equal(r.status,'complete',JSON.stringify(r));
   for(const t of p.summons)assert.equal(f.ps.board.get(`${t.row},${t.col}`).ownerUid,t.ownerUid);
 });
+
+test('target-layout/2 deploys from hand, stashes from board, and swaps when full',t=>{
+  const f=fixture(t,2);
+  const onBoard=operator(f,'chess_char_1_19_a'),onBoard2=operator(f,'chess_char_1_19_a');
+  const fromHand=give(f,'chess','chess_char_1_19_b');
+  const [tr,tc]=[...f.ps.deployMap().keys()].map(parseKey).find(([r,c])=>!f.ps.board.has(`${r},${c}`)&&f.ps._legal(fromHand,r,c));
+  // Swap roster while empty hand slots exist: withdraw onBoard & onBoard2, deploy fromHand.
+  const p1=makePlan(f.match,f.ps,[{uid:fromHand.uid,row:tr,col:tc,dir:'DOWN'}],[]);
+  const r1=executeLayout(f.match,f.ps,p1);
+  assert.equal(r1.status,'complete',JSON.stringify(r1));
+  assert.equal(f.ps.find(fromHand.uid).area,'board');
+  assert.equal(f.ps.find(onBoard.uid).area,'hand');
+  assert.equal(f.ps.find(onBoard2.uid).area,'hand');
+  // Full hand at deploy cap: swap hand operator directly with unwanted board operator.
+  const keepBoard=give(f,'chess','chess_char_1_19_a');
+  const [kr,kc]=[...f.ps.deployMap().keys()].map(parseKey).find(([r,c])=>!f.ps.board.has(`${r},${c}`)&&f.ps._legal(keepBoard,r,c));
+  command(f,{t:'g.move',uid:keepBoard.uid,to:{area:'board',row:kr,col:kc},dir:'RIGHT'});
+  fillHand(f);
+  const p2=makePlan(f.match,f.ps,[{uid:onBoard.uid,row:tr,col:tc,dir:'LEFT'},{uid:keepBoard.uid,row:kr,col:kc,dir:'UP'}],[]);
+  const r2=executeLayout(f.match,f.ps,p2);
+  assert.equal(r2.status,'complete',JSON.stringify(r2));
+  assert.equal(f.ps.find(onBoard.uid).area,'board');
+  assert.equal(f.ps.find(fromHand.uid).area,'hand');
+  assert.ok(f.ps.hand.every(Boolean));
+});
+
+test('target-layout/2 deploys hand summoner and places its newly granted summon',t=>{
+  const f=fixture(t,2);
+  const summoner=give(f,'chess','chess_char_3_14_a');
+  const tokenId='token_10028_vigil_wolf',proto={kind:'token',id:tokenId,ownerUid:summoner.uid};
+  let start,tokenCell;
+  for(const key of f.ps.deployMap().keys()) {
+    const [row,col]=parseKey(key);
+    if(!f.ps._legal(summoner,row,col))continue;
+    const found=[...f.ps.deployMap().keys()].map(parseKey).find(([r,c])=>`${r},${c}`!==key&&f.ps._legal(proto,r,c,{piece:summoner,key,dir:'RIGHT'}));
+    if(found){start=[row,col];tokenCell=found;break;}
+  }
+  assert.ok(start&&tokenCell);
+  const p=makePlan(f.match,f.ps,[{uid:summoner.uid,row:start[0],col:start[1],dir:'RIGHT'}],[{ownerUid:summoner.uid,tokenId,row:tokenCell[0],col:tokenCell[1],dir:'UP'}]);
+  const r=executeLayout(f.match,f.ps,p);
+  assert.equal(r.status,'complete',JSON.stringify(r));
+  assert.equal(f.ps.board.get(`${start[0]},${start[1]}`)?.uid,summoner.uid);
+  assert.equal(f.ps.board.get(`${tokenCell[0]},${tokenCell[1]}`)?.ownerUid,summoner.uid);
+});

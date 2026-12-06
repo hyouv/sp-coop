@@ -16,7 +16,7 @@ from .observation import encode_observation,pack_observations
 
 def target_record(spec,target,catalog):
     rows=expand_spec(spec,catalog);ops={o['uid']:o for o in target['operators']}
-    if set(ops)!={o['uid'] for o in spec['operators']}:raise ValueError('Teacher target changes operator roster')
+    if not set(ops).issubset({o['uid'] for o in spec['operators']}):raise ValueError('Teacher target references unknown operator')
     summons=defaultdict(list)
     for s in target['summons']:summons[(s['ownerUid'],s['tokenId'])].append(s)
     for group in summons.values():group.sort(key=lambda s:(s['row'],s['col'],s['dir']))
@@ -25,10 +25,16 @@ def target_record(spec,target,catalog):
         return ((t['row']-9)*9+t['col']-2)*4+DIRS.index(t['dir'])
     used=set();operator_choices=[];choices=[];masks=[]
     for row in rows:
-        if row['kind']==0:choice=code(ops[spec['operators'][row['op']]['uid']])
+        if row['kind']==0:
+            uid=spec['operators'][row['op']]['uid']
+            choice=code(ops[uid]) if uid in ops else STASH
         else:
+            owner_choice=operator_choices[row['group']['ownerIndex']]
             group=summons[(row['group']['ownerUid'],row['group']['id'])]
-            choice=code(group.pop(0)) if group else STASH
+            if owner_choice==STASH:
+                if group:raise ValueError('Teacher target places summon for stashed owner')
+                choice=STASH
+            else:choice=code(group.pop(0)) if group else STASH
         mask=choice_mask(row,spec,used,operator_choices)
         if not mask[choice]:raise ValueError(f'Teacher target violates original engine mask: {row}, choice={choice}')
         choices.append(choice);masks.append(torch.from_numpy(mask))
@@ -48,7 +54,7 @@ def convert(path):
             raw=json.loads(line)
             if header is None:
                 header=raw
-                if raw.get('schema')!='bot-layout-demonstration/2' or raw.get('seats')!=4:raise ValueError('Unexpected teacher schema')
+                if raw.get('schema')!='bot-layout-demonstration/3' or raw.get('seats')!=4:raise ValueError('Unexpected teacher schema')
                 continue
             if raw.get('terminal'):summary=raw;continue
             frame=raw['frame'];seat=frame['seat'];rnd=int(frame['pub'].get('round') or 0)
