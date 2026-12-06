@@ -38,8 +38,8 @@
   "kl_estimator": "squared_log_ratio",
   "reference_coefficient": 0.04,
   "reference_anneal_updates": 100,
-  "reference_checkpoint": "runs/bot600_bc10_select_20261204/best.pt",
-  "reference_sha256": "8c0362e912ad91ee5c851d4bd2dd822189b3fd7adf5d7b695220fd2338cc9a90",
+  "reference_checkpoint": "runs/bot600_roster_bc10_20261206/best.pt",
+  "reference_sha256": "63b4d8b4e537a6366d00c27ba28e5917407a341bcde6111d09468ccaf5ae918c",
   "value_coefficient": 0.5,
   "entropy_coefficient": 0.004,
   "entropy_coefficient_end": 0.0008,
@@ -88,7 +88,7 @@
     "round_discount": 0.97,
     "round_gae_lambda": 0.95
   },
-  "notes": "Prepared only. Per-seat decision-clock GAE with shared room rewards; all personal PREP/repeat/forced costs normalized by four. Team LP already averages four seats and now includes the terminal snapshot. Same BC600 weights, repository NORMAL optimizer, 120 rooms and logical1024/micro256. Early checks through update10; fixed evaluations at6/10/20/final. No training on prepare. Selected BC policy is unchanged; independent critic output layer reset to zero before five new-reward warmup updates. User-authorized continuation from update17: skip JS WorkerError rooms, discard whole trajectories and replace training seeds; fixed dev errors invalidate best selection. Continue beyond update25 until explicit stop.request; existing 360-update LR schedule clamps to its floor thereafter.",
+  "notes": "Fresh PPO from joint roster+placement BC10 (bot600_roster_bc10_20261206, epoch 7). Non-temp PREP g.move removed; Target Layout jointly chooses board roster + hand deployments (STASH=144) and positions/facings. Per-seat decision-clock GAE, repository-normal-v1, 60 workers, 120 rooms, logical1024/micro512, continue_until_stopped.",
   "credit_assignment": "seat_shared_room_reward_v1",
   "local_penalty_divisor": 4,
   "minimum_available_ram_gib": 2,
@@ -98,7 +98,6 @@
     10
   ],
   "baseline_file": "reports/coop-seat-preflight-20261204/baseline/baseline.json",
-  "critic_initialization": "zero_output_after_bc",
   "skip_failed_rooms": true,
   "continue_until_stopped": true,
   "performance": {
