@@ -22,11 +22,8 @@ def schedule(cfg,number):
     actor=cfg['actor_lr_end']+.5*(cfg['learning_rates']['actor']-cfg['actor_lr_end'])*(1+math.cos(math.pi*progress))
     critic_only=number<=warmup
     critic=cfg['critic_warmup_lr'] if critic_only else min(cfg['critic_warmup_lr'],max(cfg['critic_lr_min'],actor*cfg['critic_lr_mult']))
-    raw_layout_mult=cfg.get('layout_lr_mult')
-    layout_mult=(cfg['learning_rates']['layout']/cfg['learning_rates']['actor']) if raw_layout_mult is None else float(raw_layout_mult)
-    layout=actor*layout_mult
     return dict(critic_only=critic_only,stage='critic' if critic_only else 'full',
-        learning_rates=dict(actor=actor,adapter=actor,layout=layout,critic=critic),
+        learning_rates=dict(actor=actor,adapter=actor,layout=actor,critic=critic),
         entropy_coefficient=cfg['entropy_coefficient']+(cfg['entropy_coefficient_end']-cfg['entropy_coefficient'])*progress,
         strategic_entropy_coefficient=cfg['strategic_entropy_coefficient']+(cfg['strategic_entropy_coefficient_end']-cfg['strategic_entropy_coefficient'])*progress,
         reference_coefficient=cfg['reference_coefficient']*(1-min(1.,step/cfg['reference_anneal_updates'])),

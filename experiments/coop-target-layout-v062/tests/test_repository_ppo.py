@@ -25,15 +25,6 @@ class RepositoryMathChecks(unittest.TestCase):
         self.assertAlmostEqual(last['entropy_coefficient'],.0008)
         self.assertGreater(repo.schedule(self.cfg,25)['learning_rates']['actor'],2.4e-5)
 
-    def test_layout_lr_mult_scales_layout_independently(self):
-        default_start=repo.schedule(self.cfg,6);self.assertEqual(default_start['learning_rates']['layout'],default_start['learning_rates']['actor'])
-        scaled=deepcopy(self.cfg);scaled['learning_rates']=dict(scaled['learning_rates'],actor=4e-5,layout=2e-5,critic=1.6e-4)
-        scaled['actor_lr_end']=6.4e-6;scaled['critic_lr_min']=4.8e-5;scaled['layout_lr_mult']=0.5
-        validate_config(scaled)
-        s_start=repo.schedule(scaled,6);s_end=repo.schedule(scaled,360)
-        self.assertAlmostEqual(s_start['learning_rates']['actor'],4e-5);self.assertAlmostEqual(s_start['learning_rates']['layout'],2e-5)
-        self.assertAlmostEqual(s_end['learning_rates']['actor'],6.4e-6);self.assertAlmostEqual(s_end['learning_rates']['layout'],3.2e-6)
-
     def test_gae_opening_mc_and_intra_round_decay(self):
         ep=[dict(kind='economy',a_type=a,done=i==3,value=0.,reward=float(i==3),round_end=i==1)
             for i,a in enumerate([14,0,16,0])]
