@@ -136,7 +136,28 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,check_
     entropy=torch.where(mask,out['full_entropy']*cfg['strategic_entropy_multiplier'],out['entropy']).mean()
     # Convert the logical-batch conditional mean to a microbatch contribution.
     bonus=out['full_entropy'][mask].sum()/max(1,strategic_count)*logical_size/len(rows)
-    policy=-torch.minimum(ratio*adv,ratio.clamp(1-eps,1+eps)*adv).mean()
+    row_pol=-torch.minimum(ratio*adv,ratio.clamp(1-eps,1+eps)*adv)
+    if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:
+        ls=out['layout_steps']
+        if not ls['has_old']:raise ValueError('Missing old_step_log_probs for per_operator layout PPO')
+        idx=ls['indices'].to(device)
+        if ls['step_log_probs'].shape[0]>0:
+            active=ls['active'].to(device);denom=ls['lengths'].to(device).clamp_min(1).float()
+            old_step=ls['old_step_log_probs'].to(device)
+            step_raw=(ls['step_log_probs']-old_step)*active
+            if check_finite and not torch.isfinite(step_raw).all():raise FloatingPointError('Nonfinite per-operator PPO ratio')
+            step_lr=step_raw.clamp(-20.,20.);step_ratio=step_lr.exp()
+            adv_exp=adv[idx].unsqueeze(0)
+            step_surr=-torch.minimum(step_ratio*adv_exp,step_ratio.clamp(1-eps,1+eps)*adv_exp)
+            lay_pol=((step_surr*active).sum(0)/denom).to(row_pol.dtype)
+            lay_kl=((.5*step_lr.square()*active).sum(0)/denom).to(kl.dtype)
+            lay_clip=((((step_ratio-1.).abs()>eps).float()*active).sum(0)/denom).to(clipped.dtype)
+        else:
+            lay_pol=row_pol.new_zeros(len(idx));lay_kl=kl.new_zeros(len(idx));lay_clip=clipped.new_zeros(len(idx))
+        row_pol=row_pol.clone();row_pol[idx]=lay_pol
+        kl=kl.clone();kl[idx]=lay_kl
+        clipped=clipped.clone();clipped[idx]=lay_clip
+    policy=row_pol.mean()
     anchor=.5*(out['log_prob']-ref).square().mean() if ref is not None else value.new_zeros(())
     if cfg.get('critic_only'):
         loss=value;policy=policy.detach()*0;anchor=anchor.detach()*0;kl=kl.detach()*0;clipped=clipped*0
@@ -198,6 +219,10 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
                                 refs_device[subdev] if refs_device is not None else None,n,nstrat,check_finite=False)
                         old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
                         finite=finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
+                        if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:
+                            ls=out['layout_steps']
+                            if ls['step_log_probs'].shape[0]>0:
+                                finite=finite & torch.isfinite((ls['step_log_probs'].detach()-ls['old_step_log_probs'].to(device))*ls['active'].to(device)).all()
                         weight=len(sub)/n;(loss*weight).backward()
                         for kind in ('economy','layout'):
                             flags=[r['kind']==kind for r in subrows];count=sum(flags)

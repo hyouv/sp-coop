@@ -156,7 +156,7 @@ class TargetPolicy(CoopPolicy):
     def decode_layout_cpu(self,specs,rngs,prepared,*,temperature=1.):
         if temperature<0:raise ValueError('Sampling temperature must be nonnegative')
         rows=prepared['rows'];lengths=prepared['lengths'];max_steps=prepared['max_steps']
-        b=len(rows);used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows]
+        b=len(rows);used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows];step_lps=[[] for _ in rows]
         if max_steps>0:
             keys_cpu=prepared['keys_cpu'];hidden_cpu=prepared['hidden_cpu'];units_cpu=prepared['units_cpu']
             w_ih,w_hh,b_ih,b_hh=prepared['gru_weights']
@@ -176,14 +176,16 @@ class TargetPolicy(CoopPolicy):
                     probs=F.softmax((logits/temperature).masked_fill(~mask_cpu,-1e9),-1)
                     uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],dtype=torch.float32).clamp(1e-7,1-1e-7)
                     selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
-                lp_cpu+=logs.gather(1,selected[:,None]).squeeze(1)*active
+                step_lp=logs.gather(1,selected[:,None]).squeeze(1)
+                lp_cpu+=step_lp*active
                 ent_cpu+=-(logs*logs.exp()).sum(-1)*active
                 next_hidden=torch._VF.gru_cell(units_cpu[:,step]+keys_cpu[ar_cpu,selected],hidden_cpu,w_ih,w_hh,b_ih,b_hh)
                 hidden_cpu=torch.where(active[:,None],next_hidden,hidden_cpu)
+                step_lp_list=step_lp.tolist()
                 for i,choice in enumerate(selected.tolist()):
                     if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
                     if step>=lengths[i]:continue
-                    choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()))
+                    choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()));step_lps[i].append(float(step_lp_list[i]))
                     if rows[i][step]['kind']==0:ops[i].append(choice)
                     if choice!=STASH:used[i].add(choice//4)
             lp_list=lp_cpu.tolist()
@@ -194,7 +196,8 @@ class TargetPolicy(CoopPolicy):
         for i,r in enumerate(rows):
             records.append(dict(source=torch.tensor([x['source'] for x in r],dtype=torch.long),
                 entity=torch.tensor([x['entity'] for x in r],dtype=torch.long),kind=torch.tensor([x['kind'] for x in r],dtype=torch.long),
-                choices=torch.tensor(choices[i],dtype=torch.long),masks=torch.stack(masks[i]) if masks[i] else torch.empty((0,145),dtype=torch.bool)))
+                choices=torch.tensor(choices[i],dtype=torch.long),masks=torch.stack(masks[i]) if masks[i] else torch.empty((0,145),dtype=torch.bool),
+                old_step_log_probs=torch.tensor(step_lps[i],dtype=torch.float32)))
         return dict(plans=[decoded_plan(s,r,c) for s,r,c in zip(specs,rows,choices)],records=records,
             log_prob=lp_list,value=prepared['values_list'],entropy=ent_list)
 
@@ -210,7 +213,7 @@ class TargetPolicy(CoopPolicy):
         if use_cpu:
             return self.decode_layout_cpu(specs,rngs,self.prepare_layout_cpu(specs,encoded=(h,values),device=device,bf16=bf16),temperature=temperature)
         rows=[expand_spec(s,self.catalog) for s in specs]
-        used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows]
+        used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows];step_lps=[[] for _ in rows]
         lengths=[len(x) for x in rows];b=len(rows);max_steps=max(lengths,default=0)
         with amp_autocast(device,bf16):
             keys,hidden=self._layout_context(h)
@@ -233,14 +236,16 @@ class TargetPolicy(CoopPolicy):
                         probs=F.softmax((logits.float()/temperature).masked_fill(~mask,-1e9),-1)
                         uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],device=h.device,dtype=torch.float32).clamp(1e-7,1-1e-7)
                         selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
-                    lp+=logs.gather(1,selected[:,None]).squeeze(1)*active
+                    step_lp=logs.gather(1,selected[:,None]).squeeze(1)
+                    lp+=step_lp*active
                     entropy+=-(logs*logs.exp()).sum(-1)*active
                     next_hidden=self.layout_gru(unit+keys[torch.arange(b,device=h.device),selected],hidden)
                     hidden=torch.where(active[:,None],next_hidden,hidden)
+                    step_lp_list=step_lp.cpu().tolist()
                     for i,choice in enumerate(selected.cpu().tolist()):
                         if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
                         if step>=lengths[i]:continue
-                        choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()))
+                        choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()));step_lps[i].append(float(step_lp_list[i]))
                         if rows[i][step]['kind']==0:ops[i].append(choice)
                         if choice!=STASH:used[i].add(choice//4)
         lp_list=lp.cpu().tolist();values_list=values.float().cpu().tolist()
@@ -249,7 +254,8 @@ class TargetPolicy(CoopPolicy):
         for i,r in enumerate(rows):
             records.append(dict(source=torch.tensor([x['source'] for x in r],dtype=torch.long),
                 entity=torch.tensor([x['entity'] for x in r],dtype=torch.long),kind=torch.tensor([x['kind'] for x in r],dtype=torch.long),
-                choices=torch.tensor(choices[i],dtype=torch.long),masks=torch.stack(masks[i]) if masks[i] else torch.empty((0,145),dtype=torch.bool)))
+                choices=torch.tensor(choices[i],dtype=torch.long),masks=torch.stack(masks[i]) if masks[i] else torch.empty((0,145),dtype=torch.bool),
+                old_step_log_probs=torch.tensor(step_lps[i],dtype=torch.float32)))
         return dict(plans=[decoded_plan(s,r,c) for s,r,c in zip(specs,rows,choices)],records=records,
             log_prob=lp_list,value=values_list,entropy=ent_list)
 

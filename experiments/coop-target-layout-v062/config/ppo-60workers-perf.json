@@ -88,7 +88,7 @@
     "round_discount": 0.97,
     "round_gae_lambda": 0.95
   },
-  "notes": "Fresh PPO from joint roster+placement BC10 (bot600_roster_bc10_20261206, epoch 7). Non-temp PREP g.move removed; Target Layout jointly chooses board roster + hand deployments (STASH=144) and positions/facings. Per-seat decision-clock GAE, repository-normal-v1, 60 workers, 120 rooms, logical1024/micro512, continue_until_stopped.",
+  "notes": "Forked from update 112 (runs/remote4090_gpu1_roster_layout_ppo_compilefix_20261206/last.pt) with Plan A (layout_ppo_mode=per_operator: token/operator-level independent PPO clipping & averaging). Baseline LRs (actor/adapter/layout=2.5e-5->4e-6, critic=1e-4->3e-5), refC annealed to 0 after U105, joint roster+placement Target Layout, per-seat GAE, 60 workers, 120 rooms, continue_until_stopped.",
   "credit_assignment": "seat_shared_room_reward_v1",
   "local_penalty_divisor": 4,
   "minimum_available_ram_gib": 2,
@@ -106,5 +106,6 @@
     "cpu_layout_decode": true,
     "compile_encoder": true,
     "reference_tokens_per_view": 133
-  }
+  },
+  "layout_ppo_mode": "per_operator"
 }

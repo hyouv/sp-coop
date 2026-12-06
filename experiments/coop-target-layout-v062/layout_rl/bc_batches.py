@@ -40,12 +40,16 @@ def prepare_batch(rows):
             records=[r['layout'] for r in selected];lengths=torch.tensor([len(r['choices']) for r in records]);steps=int(lengths.max())
             shape=(steps,len(records));fields={k:torch.zeros(shape,dtype=torch.long) for k in ('source','entity','kind','choices')}
             fields['choices'].fill_(STASH);masks=torch.zeros((*shape,145),dtype=torch.bool);masks[:,:,STASH]=True
+            old_step_log_probs=torch.zeros(shape,dtype=torch.float32)
+            has_old_step_log_probs=all('old_step_log_probs' in r for r in records)
             for i,r in enumerate(records):
                 length=len(r['choices'])
                 for k in fields:fields[k][:length,i]=r[k]
                 masks[:length,i]=r['masks']
+                if 'old_step_log_probs' in r:old_step_log_probs[:length,i]=r['old_step_log_probs']
             if not masks.gather(2,fields['choices'][:,:,None]).all():raise ValueError('Stored layout choice violates its rollout mask')
-            tensors['layout']=dict(**fields,masks=masks,active=torch.arange(steps)[:,None]<lengths[None,:],lengths=lengths)
+            tensors['layout']=dict(**fields,masks=masks,active=torch.arange(steps)[:,None]<lengths[None,:],lengths=lengths,
+                old_step_log_probs=old_step_log_probs,has_old_step_log_probs=has_old_step_log_probs)
             live=[i for i in indices if len(rows[i]['layout']['choices'])]
             if live:reductions[kind]=dict(indices=torch.tensor(live),scale=torch.tensor([len(rows[i]['layout']['choices']) for i in live]))
         branches.append(dict(kind=kind,tensors=tensors,indices=torch.tensor(indices)));order.extend(indices)
@@ -53,7 +57,7 @@ def prepare_batch(rows):
                 returns=torch.tensor([r['returns'] for r in rows],dtype=torch.float32),size=len(rows))
 
 def evaluate_prepared(model,batch,*,compute_value=True):
-    outputs=[]
+    outputs=[];layout_steps=None
     cat,cont,valid=batch['observations']
     h_all=model.encode_tokens(cat,cont,valid,compute_value=compute_value)
     values=model.predict_values(h_all[:,1]).clone() if compute_value else h_all.new_zeros(len(h_all),dtype=torch.float32)
@@ -66,7 +70,7 @@ def evaluate_prepared(model,batch,*,compute_value=True):
             out['entropy']=out['type_ent']+out['band_ent']+.5*out['src_ent']+.15*out['tgt_ent']+.15*out['opt_ent']
         else:
             keys,hidden=model._layout_context(h);record=t['layout'];b=len(h);steps=len(record['active'])
-            lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp)
+            lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp);step_lps=[]
             if steps:
                 index=torch.arange(b,device=h.device);scale=math.sqrt(model.layout_width)
                 units=model.layout_unit(h[index[None,:],record['source']]+model.entity_emb(record['entity'])+model.layout_kind(record['kind']))
@@ -74,13 +78,21 @@ def evaluate_prepared(model,batch,*,compute_value=True):
                     active=record['active'][step];selected=record['choices'][step];unit=units[step]
                     logits=torch.einsum('bd,bkd->bk',torch.tanh(unit+hidden),keys)/scale
                     logs=F.log_softmax(logits.float().masked_fill(~record['masks'][step],-1e9),-1)
-                    lp=lp+logs.gather(1,selected[:,None]).squeeze(1)*active
+                    step_lp=logs.gather(1,selected[:,None]).squeeze(1)
+                    lp=lp+step_lp*active;step_lps.append(step_lp)
                     entropy=entropy-(logs*logs.exp()).sum(-1)*active
                     hidden=torch.where(active[:,None],model.layout_gru(unit+keys[index,selected],hidden),hidden)
             out=dict(log_prob=lp,entropy=entropy/record['lengths'].clamp_min(1),value=value)
             out['full_entropy']=out['entropy']
+            layout_steps=dict(indices=indices.to(h.device),
+                step_log_probs=torch.stack(step_lps) if step_lps else lp.new_zeros((0,b)),
+                old_step_log_probs=record['old_step_log_probs'].to(h.device),
+                active=record['active'].to(h.device),lengths=record['lengths'].to(h.device),
+                has_old=record['has_old_step_log_probs'])
         outputs.append(out)
-    return {k:torch.cat([out[k] for out in outputs]).index_select(0,batch['restore']) for k in ('log_prob','entropy','full_entropy','value')}
+    merged={k:torch.cat([out[k] for out in outputs]).index_select(0,batch['restore']) for k in ('log_prob','entropy','full_entropy','value')}
+    if layout_steps is not None:merged['layout_steps']=layout_steps
+    return merged
 
 def prepared_objective(out,batch):
     parts={};terms=[]

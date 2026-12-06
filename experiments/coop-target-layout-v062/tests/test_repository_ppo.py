@@ -152,4 +152,40 @@ class RepositoryLearningChecks(unittest.TestCase):
                 self.assertEqual(json.loads((run/'status.json').read_text())['phase'],'completed_paused')
 
 
+    def test_per_operator_layout_ppo_clips_independently(self):
+        import numpy as np
+        f,rows,cfg=self.fixture()
+        lay_row=rows[1]
+        self.assertIn('old_step_log_probs',lay_row['layout'])
+        self.assertAlmostEqual(float(lay_row['layout']['old_step_log_probs'].sum()),float(lay_row['old_log_prob']),places=5)
+        base_op=dict(f.fixture['layout']['layout_spec']['operators'][0]);spec={'playerId':'p0','round':1,'basedOn':0,'deployCap':2,'maxStash':10,'operators':[dict(base_op,uid='u0'),dict(base_op,uid='u1')],'summons':[]}
+        c=lay_row['cat_ids'][None];x=lay_row['cont_feats'][None];v=lay_row['valid_mask'][None]
+        cpu_out=f.model.act_layout(c,x,v,[spec],[np.random.default_rng(3)],temperature=1.,device='cpu')
+        self.assertEqual(len(cpu_out['records'][0]['old_step_log_probs']),2)
+        self.assertAlmostEqual(float(cpu_out['records'][0]['old_step_log_probs'].sum()),float(cpu_out['log_prob'][0]),places=5)
+        if torch.cuda.is_available():
+            m_gpu=deepcopy(f.model).cuda()
+            gpu_out=m_gpu.act_layout(c.cuda(),x.cuda(),v.cuda(),[spec],[np.random.default_rng(3)],temperature=1.,device='cuda',decode_on_cpu=False)
+            self.assertAlmostEqual(float(gpu_out['records'][0]['old_step_log_probs'].sum()),float(gpu_out['log_prob'][0]),places=5)
+        step_lp=torch.tensor([[0.5],[0.05]],requires_grad=True)
+        out=dict(log_prob=step_lp.sum().unsqueeze(0),entropy=torch.tensor([0.5]),full_entropy=torch.tensor([0.5]),value=torch.tensor([0.0]),
+            layout_steps=dict(indices=torch.tensor([0]),step_log_probs=step_lp,old_step_log_probs=torch.tensor([[0.0],[0.0]]),
+                active=torch.tensor([[True],[True]]),lengths=torch.tensor([2]),has_old=True))
+        synth=[dict(kind='economy',phase='PREP',a_type=0,old_log_prob=0.0)]
+        adv=torch.tensor([1.0]);ret=torch.tensor([0.0])
+        base_cfg=dict(cfg,critic_only=False,reference_coefficient=0.0,value_coefficient=0.0,entropy_coefficient=0.0,strategic_entropy_coefficient=0.0,clip_epsilon=0.2)
+        validate_config(dict(cfg,layout_ppo_mode='per_operator'))
+        loss_per,info_per=repo.objective(out,synth,adv,ret,dict(base_cfg,layout_ppo_mode='per_operator'),None,1,0)
+        self.assertAlmostEqual(float(info_per['clip_fraction'].item()),0.5,places=5)
+        self.assertAlmostEqual(float(info_per['kl'].item()),0.5*(0.5**2+0.05**2)/2,places=6)
+        loss_per.backward()
+        self.assertAlmostEqual(float(step_lp.grad[0,0].item()),0.0,places=6)
+        self.assertLess(float(step_lp.grad[1,0].item()),-1.0/2*0.9)
+        step_lp2=torch.tensor([[0.5],[0.05]],requires_grad=True)
+        out2=dict(out,log_prob=step_lp2.sum().unsqueeze(0),layout_steps=dict(out['layout_steps'],step_log_probs=step_lp2))
+        loss_seq,info_seq=repo.objective(out2,synth,adv,ret,base_cfg,None,1,0)
+        self.assertAlmostEqual(float(info_seq['clip_fraction'].item()),1.0,places=5)
+        loss_seq.backward()
+        self.assertAlmostEqual(float(step_lp2.grad.abs().max().item()),0.0,places=6)
+
 if __name__=='__main__':unittest.main()
