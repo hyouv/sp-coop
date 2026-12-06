@@ -73,6 +73,7 @@ def validate_config(cfg):
         if cfg['gradient_clip_mode']!='global' or cfg['kl_estimator']!='squared_log_ratio':raise ValueError('Unsupported repository objective')
         if cfg.get('target_kl_layout') is not None or cfg.get('target_kl_economy') is not None:raise ValueError('Repository KL stops on the combined epoch mean')
         if cfg.get('layout_ppo_mode') not in (None,'sequence','per_operator'):raise ValueError('layout_ppo_mode')
+        if cfg.get('layout_policy_weight') is not None and (not np.isfinite(cfg['layout_policy_weight']) or cfg['layout_policy_weight']<=0):raise ValueError('layout_policy_weight')
         if cfg['run_until_plateau'] or cfg['evaluation_temperature']!=0:raise ValueError('Repository recipe requires finite training and greedy evaluation')
         for key in ('actor_lr_end','critic_warmup_lr','critic_lr_min','critic_lr_mult','reference_coefficient'):
             if not np.isfinite(cfg[key]) or cfg[key]<=0:raise ValueError(key)
@@ -117,7 +118,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     oldcfg=payload['training_config']
     # Runtime concurrency and the final update bound may change; optimization semantics may not.
     mutable={'workers','min_batch','batch_ms','updates'}
-    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode'}
+    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end'}
     if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
     if fork and resume:raise ValueError('Fork and resume are mutually exclusive')
     if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')

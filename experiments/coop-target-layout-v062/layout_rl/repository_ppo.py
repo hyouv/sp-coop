@@ -149,7 +149,7 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,check_
             step_lr=step_raw.clamp(-20.,20.);step_ratio=step_lr.exp()
             adv_exp=adv[idx].unsqueeze(0)
             step_surr=-torch.minimum(step_ratio*adv_exp,step_ratio.clamp(1-eps,1+eps)*adv_exp)
-            lay_pol=((step_surr*active).sum(0)/denom).to(row_pol.dtype)
+            lay_pol=(((step_surr*active).sum(0)/denom)*float(cfg.get('layout_policy_weight',1.))).to(row_pol.dtype)
             lay_kl=((.5*step_lr.square()*active).sum(0)/denom).to(kl.dtype)
             lay_clip=((((step_ratio-1.).abs()>eps).float()*active).sum(0)/denom).to(clipped.dtype)
         else:
