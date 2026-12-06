@@ -74,11 +74,25 @@ export class LayoutSession extends RoomSession {
       this.frame.actions=[{t:'g.ready',ready:true}];
       if(frame.cactions)frame.cactions=[[0]];else frame.actions=this.frame.actions;
     } else if(frame.phase==='PREP') {
+      const underCap=ps.deployCount<ps.deployCap;
+      const hasEmptyBoardTarget=new Set();
+      if(underCap) {
+        for(const a of this.frame.actions) {
+          if(a.t!=='g.move'||a.to?.area!=='board')continue;
+          const loc=ps.find(a.uid);
+          if((loc?.area==='hand'||loc?.area==='temp')&&!ps.board.has(tileKey(a.to.row,a.to.col))) {
+            hasEmptyBoardTarget.add(a.uid);
+          }
+        }
+      }
       const keep=this.frame.actions.map((a,i)=>({a,i})).filter(({a})=>{
         if(a.t!=='g.move')return true;
         const loc=ps.find(a.uid);
         // Economy chooses roster and inventory; in-board positioning belongs to layout.
-        return !(loc?.area==='board'&&a.to?.area==='board');
+        if(loc?.area==='board'&&a.to?.area==='board')return false;
+        if(underCap&&(loc?.area==='hand'||loc?.area==='temp')&&a.to?.area==='board'
+           &&ps.board.has(tileKey(a.to.row,a.to.col))&&hasEmptyBoardTarget.has(a.uid))return false;
+        return true;
       });
       this.frame.actions=keep.map(x=>x.a);
       if(frame.cactions)frame.cactions=keep.map(x=>frame.cactions[x.i]);else frame.actions=this.frame.actions;

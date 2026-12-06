@@ -64,7 +64,7 @@ def validate_config(cfg):
     if cfg.get('skip_failed_rooms') and cfg.get('policy_backend')!='gpu_async':raise ValueError('Room recovery requires GPU async collector')
     if 'move_entropy_weights' in cfg and cfg['move_entropy_weights'] is not None:
         mw=cfg['move_entropy_weights']
-        if not isinstance(mw,dict) or set(mw)-{'src','tgt','opt'}:raise ValueError('move_entropy_weights')
+        if not isinstance(mw,dict) or set(mw)-{'type','src','tgt','opt'}:raise ValueError('move_entropy_weights')
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not np.isfinite(v) or v<0 for v in mw.values()):
             raise ValueError('move_entropy_weights')
     expected=dict(prep_decision=-.0002,round_progress=.03,forced_prep=-.1,victory=1.5,failure=-1.5,hidden_clear=.25,round_discount=.97,round_gae_lambda=.95)

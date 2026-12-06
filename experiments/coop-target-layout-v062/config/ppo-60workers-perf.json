@@ -109,7 +109,8 @@
     "reference_tokens_per_view": 133
   },
   "move_entropy_weights": {
-    "src": 0.1,
+    "type": 0.0,
+    "src": 0.05,
     "tgt": 0.0,
     "opt": 0.0
   }

@@ -57,10 +57,11 @@ def weighted_economy_entropy(out,a_type,move_entropy_weights=None):
     if not move_entropy_weights:
         return out['type_ent']+out['band_ent']+.5*out['src_ent']+.15*out['tgt_ent']+.15*out['opt_ent']
     is_move=a_type==TYPE_MOVE
+    type_w=torch.where(is_move,float(move_entropy_weights.get('type',1.)),1.)
     src_w=torch.where(is_move,float(move_entropy_weights.get('src',.5)),.5)
     tgt_w=torch.where(is_move,float(move_entropy_weights.get('tgt',.15)),.15)
     opt_w=torch.where(is_move,float(move_entropy_weights.get('opt',.15)),.15)
-    return out['type_ent']+out['band_ent']+src_w*out['src_ent']+tgt_w*out['tgt_ent']+opt_w*out['opt_ent']
+    return type_w*out['type_ent']+out['band_ent']+src_w*out['src_ent']+tgt_w*out['tgt_ent']+opt_w*out['opt_ent']
 
 def evaluate_prepared(model,batch,*,compute_value=True,move_entropy_weights=None):
     outputs=[]

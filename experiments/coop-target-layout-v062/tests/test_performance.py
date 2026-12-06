@@ -572,9 +572,9 @@ class PerformanceChecks(unittest.TestCase):
 
         cfg=json.loads((Path(__file__).resolve().parents[1]/'config'/'ppo-60workers-perf.json').read_text())
         validate_config(cfg)
-        self.assertEqual(cfg['move_entropy_weights'],{'src':0.1,'tgt':0.0,'opt':0.0})
+        self.assertEqual(cfg['move_entropy_weights'],{'type':0.0,'src':0.05,'tgt':0.0,'opt':0.0})
         with self.assertRaises(ValueError):
-            validate_config(dict(cfg,move_entropy_weights={'src':-0.1,'tgt':0.0,'opt':0.0}))
+            validate_config(dict(cfg,move_entropy_weights={'type':-0.1,'src':0.05,'tgt':0.0,'opt':0.0}))
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,move_entropy_weights={'bad_key':0.1}))
 
@@ -600,7 +600,7 @@ class PerformanceChecks(unittest.TestCase):
         self.assertGreater(float(raw_out['src_ent'][0]),0.0)
         self.assertGreater(float(raw_out['tgt_ent'][0]),0.0)
         self.assertGreater(float(raw_out['opt_ent'][0]),0.0)
-        expected_move=raw_out['type_ent'][0]+raw_out['band_ent'][0]+0.1*raw_out['src_ent'][0]
+        expected_move=raw_out['band_ent'][0]+0.05*raw_out['src_ent'][0]
         torch.testing.assert_close(weighted_out['entropy'][0],expected_move,rtol=1e-6,atol=1e-6)
         self.assertLess(float(weighted_out['entropy'][0]),float(default_out['entropy'][0]))
         torch.testing.assert_close(weighted_out['entropy'][1],default_out['entropy'][1],rtol=0,atol=0)

@@ -52,3 +52,28 @@ test('two blocked targets are recorded; fallback retains actual board and is nev
   assert.equal(s.layoutStats.blocked,2);assert.equal(s.layoutStats.complete,0);assert.equal(s.layoutStats.fallbacks,1);
   assert.equal(currentTargets(p).summons.length,summonCount);assert.equal(s.collected,0);
 });
+
+test('PREP masks hand-to-occupied moves while under deploy cap, keeps swaps at cap',t=>{
+  const s=new LayoutSession({headless:false});t.after(()=>s.dispose());
+  let f=s.reset(81000001,'mode_multi_hard',0,true);
+  for(let i=0;f.phase!=='PREP'&&i<80;i++)f=s.step({decision_id:f.decision_id,policy_version:0,action_key:0});
+  const p=s.match.order[f.seat];
+  const first=p.newPiece('chess','chess_char_1_19_a');p.stow(first);
+  const [r0,c0]=[...p.deployMap().keys()].map(parseKey).find(([r,c])=>!p.board.has(`${r},${c}`)&&p._legal(first,r,c));
+  assert.equal(s.match.handle(p.playerId,{t:'g.move',uid:first.uid,to:{area:'board',row:r0,col:c0},dir:'RIGHT'}).ok,true);
+  const second=p.newPiece('chess','chess_char_1_19_a');p.stow(second);
+  assert.ok(p.deployCount<p.deployCap);
+  s._next();
+  const secondMoves=s.frame.actions.filter(a=>a.t==='g.move'&&a.uid===second.uid&&a.to.area==='board');
+  assert.ok(secondMoves.length>0);
+  assert.ok(!secondMoves.some(a=>a.to.row===r0&&a.to.col===c0));
+  while(p.deployCount<p.deployCap) {
+    const filler=p.newPiece('chess','chess_char_1_19_a');p.stow(filler);
+    const pos=[...p.deployMap().keys()].map(parseKey).find(([r,c])=>!p.board.has(`${r},${c}`)&&p._legal(filler,r,c));
+    assert.ok(pos);
+    assert.equal(s.match.handle(p.playerId,{t:'g.move',uid:filler.uid,to:{area:'board',row:pos[0],col:pos[1]},dir:'RIGHT'}).ok,true);
+  }
+  s._next();
+  const swapMoves=s.frame.actions.filter(a=>a.t==='g.move'&&a.uid===second.uid&&a.to.area==='board');
+  assert.ok(swapMoves.some(a=>a.to.row===r0&&a.to.col===c0));
+});

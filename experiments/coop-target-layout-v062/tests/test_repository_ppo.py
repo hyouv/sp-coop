@@ -71,6 +71,21 @@ class RepositoryMathChecks(unittest.TestCase):
         self.assertEqual(t.loss_fraction,.125)
         self.assertEqual(t.repeats,1)
 
+    def test_repeat_tracking_ignores_prep_board_coordinates_and_hand_slots(self):
+        def frame(board,hand):
+            return dict(seat=0,phase='PREP',own=dict(funds=5,shop=dict(level=2,slots=[]),board=board,hand=hand,temp=[]),
+                        pub=dict(round=1,players=[dict(seat=i,lp=10) for i in range(4)]))
+        t=RewardTracker()
+        t.observe(frame([dict(uid=10,row=9,col=4,dir='RIGHT',items=[])],[dict(uid=20),None]),decision=True)
+        # Moving uid 10 to another board tile/dir and uid 20 to another hand slot is the same PREP state.
+        t.observe(frame([dict(uid=10,row=10,col=6,dir='LEFT',items=[])],[None,dict(uid=20)]),decision=True)
+        self.assertEqual(t.repeats,1)
+        # Equipping an item onto uid 10 or swapping roster uid onto board creates a new state.
+        t.observe(frame([dict(uid=10,row=10,col=6,dir='LEFT',items=[dict(id='eq_1')])],[None,dict(uid=20)]),decision=True)
+        self.assertEqual(t.repeats,1)
+        t.observe(frame([dict(uid=20,row=10,col=6,dir='RIGHT',items=[])],[dict(uid=10,items=[dict(id='eq_1')]),None]),decision=True)
+        self.assertEqual(t.repeats,1)
+
 
 class RepositoryLearningChecks(unittest.TestCase):
     @classmethod
