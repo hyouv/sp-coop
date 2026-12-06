@@ -11,7 +11,6 @@ from .observation import pack_observations,pad_pointer_mask
 from .ppo import MASK_KEYS,ACTION_KEYS
 from .model import STASH
 from .rollout_storage import row_observation
-from stronghold_rl.codec import TYPE_MOVE
 
 def map_tensors(obj,fn):
     if isinstance(obj,torch.Tensor):return fn(obj)
@@ -53,17 +52,7 @@ def prepare_batch(rows):
     return dict(observations=common,branches=branches,restore=torch.argsort(torch.tensor(order)),reductions=reductions,
                 returns=torch.tensor([r['returns'] for r in rows],dtype=torch.float32),size=len(rows))
 
-def weighted_economy_entropy(out,a_type,move_entropy_weights=None):
-    if not move_entropy_weights:
-        return out['type_ent']+out['band_ent']+.5*out['src_ent']+.15*out['tgt_ent']+.15*out['opt_ent']
-    is_move=a_type==TYPE_MOVE
-    type_w=torch.where(is_move,float(move_entropy_weights.get('type',1.)),1.)
-    src_w=torch.where(is_move,float(move_entropy_weights.get('src',.5)),.5)
-    tgt_w=torch.where(is_move,float(move_entropy_weights.get('tgt',.15)),.15)
-    opt_w=torch.where(is_move,float(move_entropy_weights.get('opt',.15)),.15)
-    return type_w*out['type_ent']+out['band_ent']+src_w*out['src_ent']+tgt_w*out['tgt_ent']+opt_w*out['opt_ent']
-
-def evaluate_prepared(model,batch,*,compute_value=True,move_entropy_weights=None):
+def evaluate_prepared(model,batch,*,compute_value=True):
     outputs=[]
     cat,cont,valid=batch['observations']
     h_all=model.encode_tokens(cat,cont,valid,compute_value=compute_value)
@@ -74,7 +63,7 @@ def evaluate_prepared(model,batch,*,compute_value=True,move_entropy_weights=None
         if branch['kind']=='economy':
             out=model.evaluate_batch(t,encoded=(h,value),compute_preds=False)
             out['full_entropy']=out['entropy']
-            out['entropy']=weighted_economy_entropy(out,t['a_type'],move_entropy_weights)
+            out['entropy']=out['type_ent']+out['band_ent']+.5*out['src_ent']+.15*out['tgt_ent']+.15*out['opt_ent']
         else:
             keys,hidden=model._layout_context(h);record=t['layout'];b=len(h);steps=len(record['active'])
             lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp)

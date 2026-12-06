@@ -107,11 +107,5 @@
     "cpu_layout_decode": true,
     "compile_encoder": true,
     "reference_tokens_per_view": 133
-  },
-  "move_entropy_weights": {
-    "type": 0.0,
-    "src": 0.05,
-    "tgt": 0.0,
-    "opt": 0.0
   }
 }

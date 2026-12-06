@@ -62,11 +62,6 @@ def validate_config(cfg):
         if not 0<=cfg.get('plateau_baseline_score',-1)<=1:raise ValueError('plateau_baseline_score')
     if cfg.get('continue_until_stopped') and cfg.get('run_until_plateau'):raise ValueError('Conflicting stopping policies')
     if cfg.get('skip_failed_rooms') and cfg.get('policy_backend')!='gpu_async':raise ValueError('Room recovery requires GPU async collector')
-    if 'move_entropy_weights' in cfg and cfg['move_entropy_weights'] is not None:
-        mw=cfg['move_entropy_weights']
-        if not isinstance(mw,dict) or set(mw)-{'type','src','tgt','opt'}:raise ValueError('move_entropy_weights')
-        if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not np.isfinite(v) or v<0 for v in mw.values()):
-            raise ValueError('move_entropy_weights')
     expected=dict(prep_decision=-.0002,round_progress=.03,forced_prep=-.1,victory=1.5,failure=-1.5,hidden_clear=.25,round_discount=.97,round_gae_lambda=.95)
     if cfg.get('ppo_recipe')=='repository-normal-v1':
         expected=dict(prep_decision=-.0005,round_progress=.04,forced_prep=-.25,repeat_state=-.015,
@@ -121,7 +116,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     oldcfg=payload['training_config']
     # Runtime concurrency and the final update bound may change; optimization semantics may not.
     mutable={'workers','min_batch','batch_ms','updates'}
-    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','move_entropy_weights'}
+    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance'}
     if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
     if fork and resume:raise ValueError('Fork and resume are mutually exclusive')
     if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')

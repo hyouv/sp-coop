@@ -5,7 +5,6 @@ import path from 'node:path';
 import { executeLayout, currentTargets, stateFingerprint } from './executor.mjs';
 const {compactOwn}=await import(pathToFileURL(path.join(SOURCE,'coop_local/adapter/session.mjs')).href);
 const {attachBattleAudit}=await import(pathToFileURL(path.join(SOURCE,'coop_local/battle_audit.mjs')).href);
-export const PREP_MOVE_CAP=16;
 const DIRS=['RIGHT','UP','LEFT','DOWN'];
 const cells=Array.from({length:36},(_,i)=>[9+Math.floor(i/9),2+i%9]);
 
@@ -36,16 +35,11 @@ export function layoutSpec(match,ps) {
 export class LayoutSession extends RoomSession {
   reset(...args) {
     this.pending=null;this.layoutFailures=new Map();
-    this.prepMoves=new Map();this._pendingMoveKey=null;
     this.layoutStats={attempts:0,complete:0,blocked:0,fallbacks:0,engine_moves:0,empty_ready:0};
     return super.reset(...args);
   }
   _next(previous=null) {
     const frame=super._next(previous),m=this.match;
-    if(this._pendingMoveKey&&previous?.accepted) {
-      this.prepMoves.set(this._pendingMoveKey,(this.prepMoves.get(this._pendingMoveKey)||0)+1);
-    }
-    this._pendingMoveKey=null;
     if(process.env.STRONG_BATTLE_AUDIT==='1'&&this.auditedMatch!==m) {
       this.audit?.detach();this.audit=attachBattleAudit(m);this.auditedMatch=m;
     }
@@ -80,29 +74,11 @@ export class LayoutSession extends RoomSession {
       this.frame.actions=[{t:'g.ready',ready:true}];
       if(frame.cactions)frame.cactions=[[0]];else frame.actions=this.frame.actions;
     } else if(frame.phase==='PREP') {
-      const atMoveCap=(this.prepMoves.get(`${m.round}:${ps.seat}`)||0)>=PREP_MOVE_CAP;
-      const underCap=ps.deployCount<ps.deployCap;
-      const hasEmptyBoardTarget=new Set();
-      if(underCap) {
-        for(const a of this.frame.actions) {
-          if(a.t!=='g.move'||a.to?.area!=='board')continue;
-          const loc=ps.find(a.uid);
-          if((loc?.area==='hand'||loc?.area==='temp')&&!ps.board.has(tileKey(a.to.row,a.to.col))) {
-            hasEmptyBoardTarget.add(a.uid);
-          }
-        }
-      }
       const keep=this.frame.actions.map((a,i)=>({a,i})).filter(({a})=>{
         if(a.t!=='g.move')return true;
         const loc=ps.find(a.uid);
         // Economy chooses roster and inventory; in-board positioning belongs to layout.
-        if(loc?.area==='board'&&a.to?.area==='board')return false;
-        if(atMoveCap&&loc?.area!=='temp') {
-          if(!(ps.deployCount===0&&loc?.area==='hand'&&a.to?.area==='board'&&!ps.board.has(tileKey(a.to.row,a.to.col))))return false;
-        }
-        if(underCap&&(loc?.area==='hand'||loc?.area==='temp')&&a.to?.area==='board'
-           &&ps.board.has(tileKey(a.to.row,a.to.col))&&hasEmptyBoardTarget.has(a.uid))return false;
-        return true;
+        return !(loc?.area==='board'&&a.to?.area==='board');
       });
       this.frame.actions=keep.map(x=>x.a);
       if(frame.cactions)frame.cactions=keep.map(x=>frame.cactions[x.i]);else frame.actions=this.frame.actions;
@@ -123,14 +99,7 @@ export class LayoutSession extends RoomSession {
       this.pending=layoutSpec(this.match,ps);this.cursor=ps.seat;this.decision++;
       return this._next({seat:ps.seat,action:{t:'finish_prep'},accepted:true});
     }
-    const isCountedMove=this.frame?.phase==='PREP'&&action?.t==='g.move'
-      &&this.match.order[this.frame.seat]?.find(action.uid)?.area!=='temp';
-    this._pendingMoveKey=isCountedMove?`${this.match.round}:${this.frame.seat}`:null;
-    try {
-      return super.step(msg);
-    } finally {
-      this._pendingMoveKey=null;
-    }
+    return super.step(msg);
   }
   _validate(msg) {
     if(!this.frame||msg.decision_id!==this.frame.decision_id||(msg.policy_version??null)!==this.policyVersion)throw Error('Stale layout decision or policy');

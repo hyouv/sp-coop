@@ -1,37 +1,5 @@
 """Read-only per-seat bookkeeping for repository reward shaping."""
-
-
-def _area_multiset(pieces):
-    return tuple(sorted(
-        (int(p['uid']),int(p.get('count') or 1),tuple(str(it.get('id') or '') for it in (p.get('items') or ())))
-        for p in (pieces or ()) if p
-    ))
-
-
-def target_layout_prep_signature(frame):
-    """Target-layout PREP signature ignoring board coordinates/directions and bench slot indices."""
-    own=frame.get('own') or {}
-    shop=own.get('shop') or {}
-    shop_slots=tuple(
-        (str(s.get('id') or ''),bool(s.get('sold')),bool(s.get('frozen'))) if s else None
-        for s in (shop.get('slots') or ())
-    )
-    reward_offer=shop.get('rewardOffer') or {}
-    reward_slots=tuple(
-        (str(s.get('id') or ''),bool(s.get('sold'))) if s else None
-        for s in (reward_offer.get('slots') or ())
-    )
-    return (
-        int(own.get('funds') or 0),
-        int(shop.get('level') or 1),
-        int(shop.get('freeRefreshes') or 0),
-        bool(shop.get('frozen')),
-        shop_slots,
-        reward_slots,
-        _area_multiset(own.get('board')),
-        _area_multiset(own.get('hand')),
-        _area_multiset(own.get('temp')),
-    )
+from stronghold_rl.rollout import prep_state_signature
 
 
 class RewardTracker:
@@ -52,7 +20,7 @@ class RewardTracker:
         self.round=rnd;self.previous=players
         if decision and frame['phase']=='PREP':
             # READY -> layout is an intentional change of decision type, not a cycle.
-            signature=(int(frame['seat']),is_layout,target_layout_prep_signature(frame))
+            signature=(int(frame['seat']),is_layout,prep_state_signature(frame))
             if signature in self.seen:self.repeats+=1
             self.seen.add(signature)
 
