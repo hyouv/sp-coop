@@ -195,11 +195,18 @@ class CoopPolicy(StrongholdPolicyNet):
         return self._team_value
 
     def configure_trainable(self,stage):
+        changed=False
         for name,p in self.named_parameters():
             critic=name.startswith(('critic_encoder.','critic_head.'))
             adapter=name.startswith(('team_encoder.','team_project.','team_attention.','team_out.','team_norm.'))
             legacy_value=name.startswith('value_head.')
-            p.requires_grad_(not legacy_value and (critic or (stage!='critic' and adapter and self.variant=='team') or stage=='full'))
+            want=not legacy_value and (critic or (stage!='critic' and adapter and self.variant=='team') or stage=='full')
+            if p.requires_grad!=want:
+                p.requires_grad_(want);changed=True
+        if changed and self._compiled_encoder is not None and self._compile_config is not None:
+            torch._dynamo.reset()
+            mode,dynamic=self._compile_config
+            self._compiled_encoder=torch.compile(self._encode_tokens_and_value,mode=mode,dynamic=dynamic)
 
 
 def load_team_checkpoint(path,catalog,variant='team',device='cuda'):

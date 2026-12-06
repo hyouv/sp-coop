@@ -255,6 +255,52 @@ class PerformanceChecks(unittest.TestCase):
 
 
     @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
+    def test_compiled_encoder_rebuilds_when_trainable_stage_changes(self):
+        from layout_rl.performance import configure_performance
+        f,_,_=repository.RepositoryLearningChecks().fixture()
+        model=f.model.cuda()
+        c4=torch.randint(0,5,(4,605,12),dtype=torch.int16,device='cuda')
+        f4=torch.randn(4,605,28,device='cuda')
+        v4=torch.ones(4,605,dtype=torch.bool,device='cuda');v4[:,450:]=False
+        configure_performance(model,{'performance':{'vectorized_embeddings':True,'compile_encoder':True}})
+        model.train()
+        model.configure_trainable('critic')
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            hc=model.encode_tokens(c4,f4,v4,compute_value=True)
+            vc=model.predict_values(hc[:,1])
+        (hc.sum()+vc.sum()).backward()
+        params=dict(model.named_parameters())
+        self.assertIsNone(params['encoder.layers.0.self_attn.in_proj_weight'].grad)
+        self.assertIsNone(params['seg_emb.weight'].grad)
+        self.assertIsNone(params['team_encoder.cont.0.weight'].grad)
+        self.assertIsNotNone(params['critic_head.3.weight'].grad)
+        self.assertGreater(float(params['critic_head.3.weight'].grad.abs().max()),0.)
+        before_enc=model._compiled_encoder
+        model.configure_trainable('full')
+        rebuilt_enc=model._compiled_encoder
+        self.assertIsNot(rebuilt_enc,before_enc)
+        model.configure_trainable('full')
+        self.assertIs(model._compiled_encoder,rebuilt_enc)
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            hf=model.encode_tokens(c4,f4,v4,compute_value=True)
+            vf=model.predict_values(hf[:,1])
+        (hf.sum()+vf.sum()).backward()
+        for k in ('encoder.layers.0.self_attn.in_proj_weight','seg_emb.weight','team_encoder.cont.0.weight','team_out.weight','critic_head.3.weight'):
+            self.assertIsNotNone(params[k].grad,k)
+            self.assertGreater(float(params[k].grad.abs().max()),0.,k)
+        gc=torch.cat([p.grad.detach().float().cpu().reshape(-1) for p in model.parameters() if p.requires_grad and p.grad is not None])
+        configure_performance(model,{'performance':{'vectorized_embeddings':True,'compile_encoder':False}})
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast('cuda',dtype=torch.bfloat16):
+            he=model.encode_tokens(c4,f4,v4,compute_value=True)
+            ve=model.predict_values(he[:,1])
+        (he.sum()+ve.sum()).backward()
+        ge=torch.cat([p.grad.detach().float().cpu().reshape(-1) for p in model.parameters() if p.requires_grad and p.grad is not None])
+        self.assertGreater(float(torch.nn.functional.cosine_similarity(ge.unsqueeze(0),gc.unsqueeze(0))),0.995)
+
+    @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
     def test_compiled_bucket_padding_matches_eager_for_overflow_inventory(self):
         from layout_rl.performance import configure_performance
         f,_,_=repository.RepositoryLearningChecks().fixture()
