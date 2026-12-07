@@ -152,6 +152,42 @@ class RepositoryMathChecks(unittest.TestCase):
         self.assertFalse(repo.strategic(dict(kind='economy',phase='PREP',a_type=TYPE_REFRESH)))
         self.assertFalse(repo.strategic(dict(kind='layout',phase='PREP',a_type=TYPE_LEVEL_UP)))
 
+    def test_late_progress_boss_damage_and_shop_level_milestones(self):
+        cfg=json.loads((ROOT/'config/ppo-coop-seat-bc10-stage2-local-reward.json').read_text(encoding='utf-8'))
+        cfg['reward']=dict(cfg['reward'],late_round_progress=0.10,late_round_start=7,boss_damage=0.6,shop_level_5=0.06,shop_level_6=0.04)
+        validate_config(cfg)
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,reward=dict(cfg['reward'],boss_damage=-0.1)))
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,reward=dict(cfg['reward'],late_round_start=15)))
+        # RewardTracker monotonic max_shop_levels_by_seat
+        def frame(rnd,lvs):
+            return dict(seat=0,phase='PREP',own={},pub=dict(round=rnd,players=[dict(seat=i,lp=20,shopLevel=lv) for i,lv in enumerate(lvs)]))
+        tracker=RewardTracker()
+        tracker.observe(frame(1,[1,1,1,1]))
+        tracker.observe(frame(8,[5,4,4,4]))
+        tracker.observe(frame(9,[4,6,4,4]))
+        self.assertEqual(tracker.fields()['max_shop_levels_by_seat'],[5,6,4,4])
+        # reweight_rooms v2: seat 0 reaches L5 between step 0->1, seat 1 reaches L5+L6 between step 1->terminal; progress spans R6->R8
+        def row(seat,prog,lvs,done=False):
+            return dict(kind='economy',phase='PREP',seat=seat,progress=prog,timeouts=0,repeat_states=0,
+                timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0],
+                team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.],
+                max_shop_levels_by_seat=list(lvs),done=done,value=0.,a_type=0)
+        ep=[row(0,5,[4,4,4,4]),row(1,8,[5,4,4,4],done=True)]
+        result=dict(rounds_passed=14,timeouts=0,repeat_states=0,timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0],
+            team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.],max_shop_levels_by_seat=[5,6,4,4],
+            boss_damage_ratio=0.5,victory=False,hidden_cleared=False)
+        repo.reweight_rooms([ep],[result],cfg)
+        # Step 0->1: rounds 6 (0.04), 7 (0.10), 8 (0.10) = 0.24; seat 0 gets L5 (+0.06), prep (-0.0005)
+        self.assertAlmostEqual(ep[0]['shared_reward'],0.04+0.10+0.10,places=6)
+        self.assertAlmostEqual(ep[0]['seat_rewards'][0],0.06-0.0005,places=6)
+        self.assertAlmostEqual(ep[0]['seat_rewards'][1],0.0,places=6)
+        # Step 1->terminal: rounds 9..14 (6*0.10=0.60) + boss_damage (0.6*0.5=0.30) + failure (-1.5); seat 1 gets L5+L6 (+0.10) + prep (-0.0005)
+        self.assertAlmostEqual(ep[1]['shared_reward'],0.60+0.30-1.5,places=6)
+        self.assertAlmostEqual(ep[1]['seat_rewards'][1],0.06+0.04-0.0005,places=6)
+        self.assertAlmostEqual(ep[1]['seat_rewards'][0],0.0,places=6)
+
 
 class RepositoryLearningChecks(unittest.TestCase):
     @classmethod

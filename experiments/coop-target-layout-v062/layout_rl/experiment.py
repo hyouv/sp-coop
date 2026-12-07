@@ -84,7 +84,13 @@ def validate_config(cfg):
             if not np.isfinite(cfg[key]) or cfg[key]<=0:raise ValueError(key)
         if not np.isfinite(cfg['reference_coefficient']) or cfg['reference_coefficient']<0:raise ValueError('reference_coefficient')
     elif cfg.get('ppo_recipe') is not None:raise ValueError('Unknown PPO recipe')
-    if cfg['reward']!=expected:raise ValueError('Reward changes require an explicit collector/GAE implementation change')
+    optional_reward={'late_round_progress','late_round_start','boss_damage','shop_level_5','shop_level_6'} if cfg.get('ppo_recipe')=='repository-normal-v1' else set()
+    rw=cfg['reward']
+    if any(rw.get(k)!=v for k,v in expected.items()) or any(k not in expected and k not in optional_reward for k in rw):
+        raise ValueError('Reward changes require an explicit collector/GAE implementation change')
+    for k in ('late_round_progress','boss_damage','shop_level_5','shop_level_6'):
+        if k in rw and (not isinstance(rw[k],(int,float)) or not np.isfinite(rw[k]) or rw[k]<0):raise ValueError(k)
+    if 'late_round_start' in rw and (not isinstance(rw['late_round_start'],int) or not 1<=rw['late_round_start']<=14):raise ValueError('late_round_start')
     if cfg.get('credit_assignment'):
         ca=cfg['credit_assignment']
         if ca=='seat_shared_room_reward_v1':
