@@ -226,6 +226,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
             from .training_checks import result_diagnostics
             stats['diagnostics']=result_diagnostics(results,cfg)
         atomic_json(output/f'validation_{number:04d}.json',stats);progress(dict(event='validation',**stats))
+        from .training_checks import format_validation_summary
+        with (output/'summary.log').open('a',encoding='utf-8') as f:f.write(format_validation_summary(stats,results)+'\n')
         if not stats.get('selection_eligible',True):return (-1.,-1.,-1.) if repository_recipe else -1.
         if repository_recipe:
             return (stats['win_rate'],sum(r['hidden_cleared'] for r in results)/max(1,len(cases)),stats['avg_rounds'])
@@ -337,6 +339,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 metrics.update(update=number,optimizer_seconds=time.perf_counter()-start,rollout=rollout,
                     peak_cuda_gb=torch.cuda.max_memory_allocated()/2**30 if device.startswith('cuda') else 0)
                 with (output/'updates.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(metrics)+'\n')
+                from .training_checks import format_update_summary
+                with (output/'summary.log').open('a',encoding='utf-8') as f:f.write(format_update_summary(metrics,room_results)+'\n')
                 progress(dict(event='update',phase='updated',**metrics))
                 if (output/'last.pt').exists():shutil.copy2(output/'last.pt',output/'previous_update.pt')
                 needs_eval=number%cfg['eval_every']==0 or number in cfg.get('early_eval_updates',[]) or (not cfg.get('run_until_plateau') and number==cfg['updates'])
