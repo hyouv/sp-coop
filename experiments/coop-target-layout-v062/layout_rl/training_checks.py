@@ -127,3 +127,55 @@ def reusable_baseline(cfg,checkpoint):
     baseline=json.loads(path.read_text(encoding='utf-8'))
     if baseline.get('status')!='completed' or baseline['signature']!=evaluation_signature(cfg,checkpoint):return None
     return baseline
+
+
+def _shop_level_rates(results):
+    total=l5=l6=0
+    for r in results or ():
+        lvs=r.get('max_shop_levels_by_seat')
+        if not lvs:continue
+        for lv in lvs:
+            total+=1
+            if lv>=5:l5+=1
+            if lv>=6:l6+=1
+    if not total:return 0.,0.
+    return l5/total,l6/total
+
+
+def format_update_summary(metrics,room_results=None):
+    import time
+    ts=time.strftime('%Y-%m-%d %H:%M:%S')
+    u=int(metrics.get('update',0))
+    stage=metrics.get('stage','full')
+    ro=metrics.get('rollout') or {}
+    bm=ro.get('by_mode') or {}
+    short={'mode_multi_normal':'N','mode_multi_hard':'H','mode_multi_abyss':'A'}
+    modes=' '.join(f"{short.get(m,m)}={d.get('wins',0)/max(1,d.get('games',0)):.3f}({d.get('wins',0)}/{d.get('games',0)})" for m,d in bm.items())
+    l5,l6=_shop_level_rates(room_results)
+    ep=(metrics.get('epoch_statistics') or [{}])[-1]
+    bkl=ep.get('branch_kl') or {}
+    ev=metrics.get('explained_variance')
+    ev_s=f'{ev:.3f}' if isinstance(ev,(int,float)) else 'nan'
+    lrs=metrics.get('effective_learning_rates') or {}
+    lr=lrs.get('actor',0.)
+    lay=ro.get('layout') or {}
+    ro_s=float(ro.get('elapsed_sec',0.))
+    opt_s=float(metrics.get('optimizer_seconds',0.))
+    return (f"[{ts}] u{u:03d} ({stage}) | {modes} rnd={float(ro.get('avg_rounds',0.)):.2f} | "
+        f"L5={l5*100:.1f}% L6={l6*100:.1f}% | "
+        f"kl={float(metrics.get('kl',0.)):.4f}(e:{float(bkl.get('economy',0.)):.4f},l:{float(bkl.get('layout',0.)):.4f}) "
+        f"cf={float(metrics.get('clip_fraction',0.)):.3f} ev={ev_s} | "
+        f"ent={float(metrics.get('entropy',0.)):.3f} sent={float(metrics.get('strategic_entropy',0.)):.3f} | "
+        f"lr={lr:.1e} | lay_blk={int(lay.get('blocked',0))} err={int(ro.get('sim_errors',0))} | {ro_s:.0f}s+{opt_s:.0f}s")
+
+
+def format_validation_summary(stats,results=None):
+    import time
+    ts=time.strftime('%Y-%m-%d %H:%M:%S')
+    u=int(stats.get('update',0))
+    bm=stats.get('by_mode') or {}
+    modes=' '.join(f"{m.replace('mode_multi_','')}:{d.get('wins',0)}/{d.get('games',0)}" for m,d in bm.items())
+    l5,l6=_shop_level_rates(results)
+    lay=stats.get('layout') or {}
+    return (f"[{ts}] VAL u{u:03d} | wr={float(stats.get('win_rate',0.)):.4f} rnd={float(stats.get('avg_rounds',0.)):.2f} | "
+        f"{modes} | L5={l5*100:.1f}% L6={l6*100:.1f}% | lay_blk={int(lay.get('blocked',0))} err={int(stats.get('sim_errors',0))}")

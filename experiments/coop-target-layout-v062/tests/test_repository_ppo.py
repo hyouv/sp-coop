@@ -195,6 +195,20 @@ class RepositoryMathChecks(unittest.TestCase):
         self.assertAlmostEqual(ep[1]['seat_rewards'][1],0.06+0.04-0.0005,places=6)
         self.assertAlmostEqual(ep[1]['seat_rewards'][0],0.0,places=6)
 
+    def test_summary_log_formatters(self):
+        from layout_rl.training_checks import format_update_summary,format_validation_summary
+        m=dict(update=6,stage='full',kl=0.005,clip_fraction=0.05,explained_variance=0.95,entropy=0.61,strategic_entropy=0.92,
+            effective_learning_rates=dict(actor=2.5e-5),optimizer_seconds=100.0,
+            epoch_statistics=[dict(branch_kl=dict(economy=0.006,layout=0.003))],
+            rollout=dict(avg_rounds=11.5,elapsed_sec=240.0,sim_errors=0,layout=dict(blocked=0),
+                by_mode=dict(mode_multi_normal=dict(wins=60,games=70),mode_multi_hard=dict(wins=10,games=170))))
+        rooms=[dict(max_shop_levels_by_seat=[5,6,4,4])]
+        line=format_update_summary(m,rooms)
+        self.assertIn('u006 (full)',line);self.assertIn('L5=50.0% L6=25.0%',line);self.assertIn('kl=0.0050',line)
+        vline=format_validation_summary(dict(update=6,win_rate=0.3333,avg_rounds=11.4,sim_errors=0,layout=dict(blocked=0),
+            by_mode=dict(mode_multi_normal=dict(wins=14,games=16),mode_multi_hard=dict(wins=2,games=16))),rooms)
+        self.assertIn('VAL u006',vline);self.assertIn('normal:14/16 hard:2/16',vline);self.assertIn('L5=50.0% L6=25.0%',vline)
+
 
 class RepositoryLearningChecks(unittest.TestCase):
     @classmethod
