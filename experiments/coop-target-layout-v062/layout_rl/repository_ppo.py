@@ -51,9 +51,9 @@ def advantages(episodes,cfg):
         if not ep or not ep[-1]['done']:raise ValueError('Only complete room trajectories are accepted')
         if any(t['done'] for t in ep[:-1]):raise ValueError('Terminal transition inside a room')
         ea=[0.]*len(ep);er=[0.]*len(ep)
-        if cfg.get('credit_assignment')=='seat_shared_room_reward_v1':
+        if cfg.get('credit_assignment') in ('seat_shared_room_reward_v1','seat_local_plus_team_reward_v2'):
             from .seat_credit import project_episode
-            groups,intervals=project_episode(ep);sequences=groups.values()
+            groups,intervals=project_episode(ep,mode=cfg['credit_assignment']);sequences=groups.values()
         else:
             sequences=[range(len(ep))];intervals={i:dict(t,discount=cfg['reward']['round_discount'] if t['round_end'] else 1.) for i,t in enumerate(ep)}
         for indices in sequences:
@@ -80,13 +80,18 @@ def advantages(episodes,cfg):
 def reweight_rooms(episodes,results,cfg):
     """Apply the repository reward constants to complete four-seat trajectories.
 
-    Team LP penalty uses the mean of four per-seat losses / initial LP. It has
-    the solo reward scale, rather than multiplying it by the number of players.
-    Counters include forced actions between model decisions and terminal events.
+    In seat_shared_room_reward_v1, all rewards flow through one room timeline.
+    In seat_local_plus_team_reward_v2, personal prep/forced/repeat penalties hit
+    only the triggering seat (1x) and LP loss is split between own_lp_weight and
+    team_lp_loss_fraction while progress/terminal/hidden remain shared.
     """
     if len(episodes)!=len(results):raise ValueError('Room/result pairing mismatch')
     rw=cfg['reward']
+    credit_mode=cfg.get('credit_assignment')
+    is_v2=credit_mode=='seat_local_plus_team_reward_v2'
     divisor=cfg.get('local_penalty_divisor',1)
+    own_lp_weight=float(cfg.get('own_lp_weight',0.5))
+    team_lp_weight=1.0-own_lp_weight
     for ep,result in zip(episodes,results):
         if not ep or not ep[-1]['done']:raise ValueError('Incomplete room')
         for i,tr in enumerate(ep):
@@ -94,15 +99,50 @@ def reweight_rooms(episodes,results,cfg):
             nxt=result if final else ep[i+1]
             progress=min(14,result['rounds_passed']) if final else nxt['progress']
             delta=max(0,progress-tr['progress'])
-            components=dict(prep=(rw['prep_decision'] if tr['phase']=='PREP' else 0.)/divisor,
-                progress=rw['round_progress']*delta,
-                forced=rw['forced_prep']*max(0,nxt['timeouts']-tr['timeouts'])/divisor,
-                repeat=rw['repeat_state']*max(0,nxt['repeat_states']-tr['repeat_states'])/divisor,
-                lp=rw['lp_loss_fraction']*max(0,nxt['team_lp_loss_fraction']-tr['team_lp_loss_fraction']),
-                terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
-                hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
-            tr.update(reward=sum(components.values()),reward_components=components,round_end=delta>0,
-                discount=rw['round_discount']**delta if cfg.get('credit_assignment') else rw['round_discount'] if delta else 1.)
+            delta_team_lp=max(0.,float(nxt['team_lp_loss_fraction'])-float(tr['team_lp_loss_fraction']))
+            if is_v2:
+                seat=tr.get('seat')
+                if seat not in (0,1,2,3):raise ValueError('seat_local_plus_team_reward_v2 requires an explicit seat in [0,3]')
+                for rec in (tr,nxt):
+                    for key in ('timeouts_by_seat','repeat_states_by_seat','seat_lp_loss_fractions'):
+                        if key not in rec or len(rec[key])!=4:raise ValueError(f'Missing 4-seat field {key} for v2 reward')
+                delta_timeouts=[max(0,int(nxt['timeouts_by_seat'][s])-int(tr['timeouts_by_seat'][s])) for s in range(4)]
+                delta_repeats=[max(0,int(nxt['repeat_states_by_seat'][s])-int(tr['repeat_states_by_seat'][s])) for s in range(4)]
+                delta_seat_lp=[max(0.,float(nxt['seat_lp_loss_fractions'][s])-float(tr['seat_lp_loss_fractions'][s])) for s in range(4)]
+                shared_components=dict(
+                    progress=rw['round_progress']*delta,
+                    team_lp=team_lp_weight*rw['lp_loss_fraction']*delta_team_lp,
+                    terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
+                    hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
+                shared_reward=sum(shared_components.values())
+                seat_components=[
+                    dict(
+                        prep=(rw['prep_decision'] if (s==seat and tr['phase']=='PREP') else 0.)/divisor,
+                        forced=rw['forced_prep']*delta_timeouts[s]/divisor,
+                        repeat=rw['repeat_state']*delta_repeats[s]/divisor,
+                        own_lp=own_lp_weight*rw['lp_loss_fraction']*delta_seat_lp[s])
+                    for s in range(4)]
+                seat_rewards=[sum(c.values()) for c in seat_components]
+                avg_private={k:sum(seat_components[s][k] for s in range(4))/4 for k in ('prep','forced','repeat','own_lp')}
+                components=dict(
+                    prep=avg_private['prep'],progress=shared_components['progress'],
+                    forced=avg_private['forced'],repeat=avg_private['repeat'],
+                    lp=avg_private['own_lp']+shared_components['team_lp'],
+                    own_lp=avg_private['own_lp'],team_lp=shared_components['team_lp'],
+                    terminal=shared_components['terminal'],hidden=shared_components['hidden'])
+                tr.update(reward=shared_reward+sum(seat_rewards)/4,reward_components=components,
+                    shared_reward=shared_reward,seat_rewards=seat_rewards,seat_reward_components=seat_components,
+                    round_end=delta>0,discount=rw['round_discount']**delta)
+            else:
+                components=dict(prep=(rw['prep_decision'] if tr['phase']=='PREP' else 0.)/divisor,
+                    progress=rw['round_progress']*delta,
+                    forced=rw['forced_prep']*max(0,nxt['timeouts']-tr['timeouts'])/divisor,
+                    repeat=rw['repeat_state']*max(0,nxt['repeat_states']-tr['repeat_states'])/divisor,
+                    lp=rw['lp_loss_fraction']*delta_team_lp,
+                    terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
+                    hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
+                tr.update(reward=sum(components.values()),reward_components=components,round_end=delta>0,
+                    discount=rw['round_discount']**delta if credit_mode else rw['round_discount'] if delta else 1.)
 
 
 @torch.no_grad()

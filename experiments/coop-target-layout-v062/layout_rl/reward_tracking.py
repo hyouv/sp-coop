@@ -5,7 +5,17 @@ from stronghold_rl.rollout import prep_state_signature
 class RewardTracker:
     def __init__(self):
         self.initial={};self.previous={};self.round=None
-        self.loss_fraction=0.;self.repeats=0;self.seen=set()
+        self.loss_fraction=0.;self.seat_loss_fractions=[0.,0.,0.,0.]
+        self.repeats=0;self.repeats_by_seat=[0,0,0,0];self.seen=set()
+
+    def _accrue_lp(self,players):
+        total_delta=0.
+        for s,lp in players.items():
+            if s in self.initial:
+                delta=max(0.,self.previous.get(s,lp)-lp)/self.initial[s]
+                if 0<=s<4:self.seat_loss_fractions[s]+=delta
+                total_delta+=delta
+        self.loss_fraction+=total_delta/4
 
     def observe(self,frame,*,decision=False,is_layout=False):
         rnd=int(frame['pub']['round'])
@@ -14,23 +24,25 @@ class RewardTracker:
             if lp>0 and seat not in self.initial:self.initial[seat]=lp
         if self.round is not None and rnd>self.round:
             # Mean seat-normalized loss keeps the solo reward scale in a team room.
-            self.loss_fraction+=sum(max(0.,self.previous.get(s,lp)-lp)/self.initial[s]
-                for s,lp in players.items() if s in self.initial)/4
+            self._accrue_lp(players)
         if rnd!=self.round:self.seen.clear()
         self.round=rnd;self.previous=players
         if decision and frame['phase']=='PREP':
             # READY -> layout is an intentional change of decision type, not a cycle.
-            signature=(int(frame['seat']),is_layout,prep_state_signature(frame))
-            if signature in self.seen:self.repeats+=1
+            seat=int(frame['seat'])
+            signature=(seat,is_layout,prep_state_signature(frame))
+            if signature in self.seen:
+                self.repeats+=1
+                if 0<=seat<4:self.repeats_by_seat[seat]+=1
             self.seen.add(signature)
 
     def fields(self):
-        return dict(repeat_states=self.repeats,team_lp_loss_fraction=self.loss_fraction)
+        return dict(repeat_states=self.repeats,repeat_states_by_seat=list(self.repeats_by_seat),
+            team_lp_loss_fraction=self.loss_fraction,seat_lp_loss_fractions=list(self.seat_loss_fractions))
 
     def terminal(self,snapshot):
         """Read authoritative final public LP, including loss on the final round."""
         if snapshot is None:raise ValueError('Missing final public LP snapshot')
         players={int(p['seat']):max(0.,float(p['lp'])) for p in snapshot['players']}
-        self.loss_fraction+=sum(max(0.,self.previous.get(s,lp)-lp)/self.initial[s]
-            for s,lp in players.items() if s in self.initial)/4
+        self._accrue_lp(players)
         self.previous=players

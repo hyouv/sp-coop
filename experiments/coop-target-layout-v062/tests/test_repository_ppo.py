@@ -97,6 +97,30 @@ class RepositoryMathChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,reference_coefficient=-0.01))
 
+    def test_stage2_local_reward_config_validates_and_schedules(self):
+        cfg=json.loads((ROOT/'config/ppo-coop-seat-bc10-stage2-local-reward.json').read_text(encoding='utf-8'))
+        validate_config(cfg)
+        self.assertEqual(cfg['credit_assignment'],'seat_local_plus_team_reward_v2')
+        self.assertEqual(cfg['local_penalty_divisor'],1)
+        self.assertEqual(cfg['own_lp_weight'],0.5)
+        for n in range(1,6):
+            s=repo.schedule(cfg,n)
+            self.assertTrue(s['critic_only'])
+            self.assertAlmostEqual(s['learning_rates']['critic'],1e-4)
+        s6=repo.schedule(cfg,6)
+        self.assertFalse(s6['critic_only'])
+        self.assertAlmostEqual(s6['learning_rates']['actor'],1.2e-5)
+        self.assertAlmostEqual(s6['learning_rates']['critic'],4.8e-5)
+        self.assertEqual(s6['reference_coefficient'],0.0)
+        s150=repo.schedule(cfg,150)
+        self.assertAlmostEqual(s150['learning_rates']['actor'],5e-6)
+        self.assertAlmostEqual(s150['learning_rates']['critic'],2e-5)
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,local_penalty_divisor=4))
+        for bad_w in (-0.1,1.2):
+            with self.assertRaises(ValueError):
+                validate_config(dict(cfg,own_lp_weight=bad_w))
+
 
 class RepositoryLearningChecks(unittest.TestCase):
     @classmethod
@@ -287,5 +311,61 @@ class RepositoryLearningChecks(unittest.TestCase):
             cfg_meta=json.loads((run/'config.json').read_text(encoding='utf-8'))
             self.assertIsNone(cfg_meta['provenance']['frozen_bc_reference'])
             self.assertEqual(cfg_meta['provenance']['warm_restart_origin']['source_update'],300)
+
+    def test_warm_restart_v2_runs_critic_warmup_then_full_update(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from contextlib import nullcontext
+        from layout_rl.experiment import train
+        from layout_rl.checkpoint import save,load
+        f,rows,base_cfg=self.fixture()
+        for i,row in enumerate(rows):
+            row.update(seat=i%4,phase='PREP',progress=i,timeouts=0,timeouts_by_seat=[0,0,0,0],
+                repeat_states=0,repeat_states_by_seat=[0,0,0,0],
+                team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.])
+        stage1_cfg=dict(base_cfg,initialization='random_all',workers=1,min_batch=1,episodes_per_update=1,
+            updates=300,schedule_total_updates=360,eval_modes=['mode_multi_normal'],eval_episodes_per_mode=1)
+        opt,groups=make_optimizer(f.model,stage1_cfg)
+        save_rows=deepcopy(rows)
+        repo.update(f.model,opt,groups,[save_rows],repo.configure_update(f.model,opt,stage1_cfg,6),'cpu',f.model)
+        stage2_v2_cfg=dict(stage1_cfg,episodes_per_update=2,minibatch=4,microbatch=2,epochs=1,
+            updates=2,schedule_total_updates=150,critic_warmup_updates=1,critic_warmup_lr=1e-4,
+            learning_rates=dict(actor=1.2e-5,adapter=1.2e-5,layout=1.2e-5,critic=4.8e-5),
+            actor_lr_end=5e-6,critic_lr_min=2e-5,
+            entropy_coefficient=0.0015,entropy_coefficient_end=0.001,
+            strategic_entropy_multiplier=2.0,strategic_entropy_coefficient=0.0006,strategic_entropy_coefficient_end=0.0004,
+            reference_coefficient=0.0,reference_checkpoint='does/not/exist.pt',reference_sha256='0'*64,
+            train_modes=['mode_multi_normal','mode_multi_hard'],train_probabilities=[0.8,0.2],
+            eval_modes=['mode_multi_normal'],eval_episodes_per_mode=1,eval_every=20,eval_initial=False,
+            early_eval_updates=[],early_monitor_updates=2,
+            credit_assignment='seat_local_plus_team_reward_v2',local_penalty_divisor=1,own_lp_weight=0.5,
+            minimum_available_ram_gib=0.1)
+        validate_config(stage2_v2_cfg)
+        class StubPool:
+            def __init__(self,*a,**kw):pass
+            def __enter__(self):return self
+            def __exit__(self,*a):pass
+            def collect(self,model,cases,**kw):
+                results=[dict(mode=c['mode'],victory=True,hidden_reached=False,hidden_cleared=False,
+                    rounds_passed=2,timeouts=0,timeouts_by_seat=[0]*4,
+                    repeat_states=0,repeat_states_by_seat=[0]*4,
+                    team_lp_loss_fraction=0.125,seat_lp_loss_fractions=[0.5,0.,0.,0.],
+                    forced=[0]*4,rejected=0) for c in cases]
+                return ([deepcopy(rows) for _ in cases] if kw['training'] else []),results,dict(win_rate=1.,avg_rounds=2.,episodes=len(results))
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp);ckpt=directory/'update_0300.pt';run=directory/'stage2_v2_run'
+            save(ckpt,f.model,opt,stage1_cfg,300,(0.86,0.1,13.0))
+            with patch('layout_rl.gpu_pool.AsyncGPUPool',StubPool),patch('layout_rl.experiment.Resources',lambda _:nullcontext()),patch('layout_rl.experiment.emit'):
+                train(stage2_v2_cfg,run,ckpt,'cpu',warm_restart=True)
+            updates=[json.loads(line) for line in (run/'updates.jsonl').read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([u['stage'] for u in updates],['critic','full'])
+            self.assertEqual(updates[0]['grad_actor'],0.0)
+            self.assertGreater(updates[1]['grad_actor'],0.0)
+            self.assertEqual(updates[0]['credit_assignment'],'seat_local_plus_team_reward_v2')
+            self.assertAlmostEqual(updates[0]['rollout']['diagnostics']['mean_seat_lp_loss_gap'],0.5)
+            _,restarted_opt,_,payload=load(run/'last.pt',f.catalog,'cpu')
+            self.assertEqual(payload['extra']['update'],2)
+            self.assertTrue(all(int(s['step'])<=1 for s in restarted_opt.state.values() if 'step' in s))
 
 if __name__=='__main__':unittest.main()

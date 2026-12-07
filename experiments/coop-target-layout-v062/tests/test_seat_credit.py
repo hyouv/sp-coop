@@ -100,5 +100,84 @@ class SeatCreditChecks(unittest.TestCase):
         torch.testing.assert_close(before['entropy'],after['entropy'],rtol=0,atol=0)
         torch.testing.assert_close(after['value'],torch.zeros(2),rtol=0,atol=0)
 
+    def _v2_row(self,seat,*,phase='CHOICE',progress=0,timeouts_by_seat=None,repeat_states_by_seat=None,seat_lp_loss_fractions=None,done=False):
+        tb=list(timeouts_by_seat or [0,0,0,0])
+        rb=list(repeat_states_by_seat or [0,0,0,0])
+        sb=list(seat_lp_loss_fractions or [0.,0.,0.,0.])
+        return dict(seat=seat,kind='economy',a_type=0,value=0.,phase=phase,progress=progress,
+            timeouts=sum(tb),timeouts_by_seat=tb,repeat_states=sum(rb),repeat_states_by_seat=rb,
+            team_lp_loss_fraction=sum(sb)/4,seat_lp_loss_fractions=sb,done=done,round_end=False,discount=1.)
+
+    def test_v2_private_penalties_only_affect_triggering_seat(self):
+        cfg=dict(self.cfg,credit_assignment='seat_local_plus_team_reward_v2',local_penalty_divisor=1,own_lp_weight=0.5)
+        ep=[
+            self._v2_row(0,phase='PREP',timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0]),
+            self._v2_row(1,phase='CHOICE',timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[1,0,0,0]),
+            self._v2_row(2,phase='CHOICE',timeouts_by_seat=[2,0,0,0],repeat_states_by_seat=[1,0,0,0]),
+            self._v2_row(3,phase='CHOICE',timeouts_by_seat=[2,0,0,0],repeat_states_by_seat=[1,0,0,0]),
+            self._v2_row(0,phase='CHOICE',timeouts_by_seat=[2,0,0,0],repeat_states_by_seat=[1,0,0,0],done=True),
+        ]
+        result=dict(rounds_passed=0,timeouts=2,timeouts_by_seat=[2,0,0,0],
+            repeat_states=1,repeat_states_by_seat=[1,0,0,0],
+            team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.],victory=True,hidden_cleared=False)
+        reweight_rooms([ep],[result],cfg)
+        self.assertAlmostEqual(ep[0]['seat_reward_components'][0]['prep'],-0.0005)
+        self.assertAlmostEqual(ep[0]['seat_reward_components'][0]['repeat'],-0.015)
+        self.assertAlmostEqual(ep[1]['seat_reward_components'][0]['forced'],-0.5)
+        for s in (1,2,3):
+            self.assertEqual(ep[0]['seat_reward_components'][s]['prep'],0.)
+            self.assertEqual(ep[0]['seat_reward_components'][s]['repeat'],0.)
+            self.assertEqual(ep[1]['seat_reward_components'][s]['forced'],0.)
+        _,projected=project_episode(ep,mode='seat_local_plus_team_reward_v2')
+        self.assertAlmostEqual(projected[0]['reward'],-0.0005-0.015-0.5)
+        for i in (1,2,3,4):self.assertAlmostEqual(projected[i]['reward'],1.5)
+        _,_,ret=advantages([ep],cfg)
+        self.assertAlmostEqual(float(ret[0]),-0.5155+0.95*1.5,places=5)
+        for i in (1,2,3,4):self.assertAlmostEqual(float(ret[i]),1.5,places=5)
+
+    def test_v2_lp_loss_splits_own_and_team_with_exact_scale_conservation(self):
+        for own_w in (0.5,0.0,1.0):
+            cfg=dict(self.cfg,credit_assignment='seat_local_plus_team_reward_v2',local_penalty_divisor=1,own_lp_weight=own_w)
+            ep=[self._v2_row(s,done=s==3) for s in range(4)]
+            result=dict(rounds_passed=0,timeouts=0,timeouts_by_seat=[0]*4,repeat_states=0,repeat_states_by_seat=[0]*4,
+                team_lp_loss_fraction=0.25,seat_lp_loss_fractions=[1.,0.,0.,0.],victory=False,hidden_cleared=False)
+            reweight_rooms([ep],[result],cfg)
+            _,_,ret=advantages([ep],cfg)
+            expected_s0=-1.5-0.15*(own_w*1.0+(1.0-own_w)*0.25)
+            expected_other=-1.5-0.15*(own_w*0.0+(1.0-own_w)*0.25)
+            self.assertAlmostEqual(float(ret[0]),expected_s0,places=5)
+            for s in (1,2,3):self.assertAlmostEqual(float(ret[s]),expected_other,places=5)
+            self.assertAlmostEqual(float(ret.mean()),-1.5-0.15*0.25,places=5)
+
+    def test_v2_reward_tracker_tracks_per_seat_lp_and_repeats(self):
+        tracker=RewardTracker()
+        def frame(seat,rnd,lps):return dict(seat=seat,phase='PREP',own={},pub=dict(round=rnd,players=[dict(seat=i,lp=lp) for i,lp in enumerate(lps)]))
+        tracker.observe(frame(0,1,[10,10,10,10]),decision=True)
+        tracker.observe(frame(0,1,[10,10,10,10]),decision=True)
+        tracker.observe(frame(2,1,[10,10,10,10]),decision=True)
+        tracker.observe(frame(2,1,[10,10,10,10]),decision=True)
+        tracker.observe(frame(1,2,[5,10,10,8]),decision=True)
+        tracker.terminal(dict(round=2,players=[dict(seat=i,lp=lp) for i,lp in enumerate([5,6,10,8])]))
+        f=tracker.fields()
+        self.assertEqual(f['repeat_states'],2)
+        self.assertEqual(f['repeat_states_by_seat'],[1,0,1,0])
+        self.assertEqual(f['seat_lp_loss_fractions'],[0.5,0.4,0.0,0.2])
+        self.assertAlmostEqual(f['team_lp_loss_fraction'],0.275)
+
+    def test_v2_eliminated_seat_stops_taking_private_penalties_but_keeps_shared_terminal(self):
+        cfg=dict(self.cfg,credit_assignment='seat_local_plus_team_reward_v2',local_penalty_divisor=1,own_lp_weight=0.5)
+        ep=[
+            self._v2_row(0,phase='CHOICE',progress=0),
+            self._v2_row(1,phase='PREP',progress=1,timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0],seat_lp_loss_fractions=[0.,0.,0.,0.]),
+            self._v2_row(1,phase='CHOICE',progress=1,timeouts_by_seat=[0,1,0,0],repeat_states_by_seat=[0,1,0,0],seat_lp_loss_fractions=[0.,0.,0.,0.],done=True),
+        ]
+        result=dict(rounds_passed=2,timeouts=1,timeouts_by_seat=[0,1,0,0],repeat_states=1,repeat_states_by_seat=[0,1,0,0],
+            team_lp_loss_fraction=0.125,seat_lp_loss_fractions=[0.,0.5,0.,0.],victory=True,hidden_cleared=False)
+        reweight_rooms([ep],[result],cfg)
+        _,projected=project_episode(ep,mode='seat_local_plus_team_reward_v2')
+        expected_s0=0.04+0.97*(0.04+0.5*(-0.15)*0.125+1.5)
+        self.assertAlmostEqual(projected[0]['reward'],expected_s0,places=6)
+        self.assertAlmostEqual(projected[1]['reward'],-0.0005-0.25-0.015,places=6)
+        self.assertAlmostEqual(projected[2]['reward'],0.04+0.5*(-0.15)*(0.5+0.125)+1.5,places=6)
 
 if __name__=='__main__':unittest.main()
