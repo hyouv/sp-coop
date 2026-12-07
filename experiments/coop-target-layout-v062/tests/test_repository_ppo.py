@@ -127,18 +127,25 @@ class RepositoryMathChecks(unittest.TestCase):
         self.assertEqual(cfg['train_modes'],['mode_multi_normal','mode_multi_hard'])
         for n in (1,5,6):
             p=repo.schedule(cfg,n)['train_probabilities']
-            self.assertAlmostEqual(p[0],0.8);self.assertAlmostEqual(p[1],0.2)
-        p_mid=repo.schedule(cfg,65)['train_probabilities']
-        self.assertAlmostEqual(p_mid[0],0.8-0.6*(59/119),places=6)
-        self.assertAlmostEqual(p_mid[1],0.2+0.6*(59/119),places=6)
-        for n in (125,150):
+            self.assertAlmostEqual(p[0],0.3);self.assertAlmostEqual(p[1],0.7)
+        p_mid=repo.schedule(cfg,35)['train_probabilities']
+        self.assertAlmostEqual(p_mid[0],0.3-0.1*(29/59),places=6)
+        self.assertAlmostEqual(p_mid[1],0.7+0.1*(29/59),places=6)
+        for n in (65,150):
             p_end=repo.schedule(cfg,n)['train_probabilities']
             self.assertAlmostEqual(p_end[0],0.2);self.assertAlmostEqual(p_end[1],0.8)
+        self.assertAlmostEqual(cfg['learning_rates']['actor'],2.5e-5)
+        self.assertAlmostEqual(cfg['actor_lr_end'],8e-6)
         self.assertAlmostEqual(cfg['entropy_coefficient'],0.0015)
         self.assertAlmostEqual(cfg['entropy_coefficient_end'],0.001)
         self.assertAlmostEqual(cfg['strategic_entropy_multiplier'],2.0)
         self.assertAlmostEqual(cfg['strategic_entropy_coefficient'],0.0006)
         self.assertAlmostEqual(cfg['strategic_entropy_coefficient_end'],0.0004)
+        self.assertAlmostEqual(cfg['reward']['late_round_progress'],0.10)
+        self.assertEqual(cfg['reward']['late_round_start'],7)
+        self.assertAlmostEqual(cfg['reward']['boss_damage'],0.6)
+        self.assertAlmostEqual(cfg['reward']['shop_level_5'],0.06)
+        self.assertAlmostEqual(cfg['reward']['shop_level_6'],0.04)
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,train_probabilities_end=[0.5,0.6]))
         with self.assertRaises(ValueError):

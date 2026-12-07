@@ -22,16 +22,16 @@
   "microbatch": 512,
   "prepared_ppo": true,
   "learning_rates": {
-    "actor": 1.2e-05,
-    "adapter": 1.2e-05,
-    "layout": 1.2e-05,
-    "critic": 4.8e-05
+    "actor": 2.5e-05,
+    "adapter": 2.5e-05,
+    "layout": 2.5e-05,
+    "critic": 0.0001
   },
-  "actor_lr_end": 5e-06,
+  "actor_lr_end": 8e-06,
   "critic_warmup_updates": 5,
-  "critic_warmup_lr": 0.0001,
+  "critic_warmup_lr": 0.00015,
   "critic_lr_mult": 4.0,
-  "critic_lr_min": 2e-05,
+  "critic_lr_min": 3e-05,
   "clip_epsilon": 0.2,
   "target_kl": 0.04,
   "kl_stop_mode": "epoch",
@@ -56,14 +56,14 @@
     "mode_multi_hard"
   ],
   "train_probabilities": [
-    0.8,
-    0.2
+    0.3,
+    0.7
   ],
   "train_probabilities_end": [
     0.2,
     0.8
   ],
-  "train_probabilities_anneal_updates": 120,
+  "train_probabilities_anneal_updates": 60,
   "train_seed_base": 300000000,
   "eval_modes": [
     "mode_multi_normal",
@@ -86,16 +86,21 @@
   "reward": {
     "prep_decision": -0.0005,
     "round_progress": 0.04,
+    "late_round_progress": 0.1,
+    "late_round_start": 7,
     "forced_prep": -0.25,
     "repeat_state": -0.015,
     "lp_loss_fraction": -0.15,
+    "boss_damage": 0.6,
+    "shop_level_5": 0.06,
+    "shop_level_6": 0.04,
     "victory": 1.5,
     "failure": -1.5,
     "hidden_clear": 0.5,
     "round_discount": 0.97,
     "round_gae_lambda": 0.95
   },
-  "notes": "Stage-2 v2 hard curriculum with higher exploration (LEVEL_UP in STRATEGIC_ACTION_TYPES, ent 0.003->0.0015, strat_ent 0.0015->0.0008 mult 3.0) on corrected Beast engine: seat_local_plus_team_reward_v2 (local_penalty_divisor=1, own_lp_weight=0.5), hard mixture linearly annealed from [0.8, 0.2] at u6 to [0.2, 0.8] at u125 over 150 total updates.",
+  "notes": "Stage-2 v2 heavy-hard warm restart: reverted global entropy (0.0015->0.001), raised actor LR (2.5e-5->8e-6), heavy Hard mix ([0.3, 0.7] -> [0.2, 0.8] over 60 updates), plus late-round progress (R7+ = 0.10), boss_damage (0.6), and per-seat L5 (+0.06) / L6 (+0.04) shop milestones with 5-update critic warmup.",
   "credit_assignment": "seat_local_plus_team_reward_v2",
   "local_penalty_divisor": 1,
   "own_lp_weight": 0.5,
