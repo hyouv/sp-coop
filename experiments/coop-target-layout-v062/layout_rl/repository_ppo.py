@@ -22,12 +22,20 @@ def schedule(cfg,number):
     actor=cfg['actor_lr_end']+.5*(cfg['learning_rates']['actor']-cfg['actor_lr_end'])*(1+math.cos(math.pi*progress))
     critic_only=number<=warmup
     critic=cfg['critic_warmup_lr'] if critic_only else min(cfg['critic_warmup_lr'],max(cfg['critic_lr_min'],actor*cfg['critic_lr_mult']))
+    probs=[float(p) for p in cfg['train_probabilities']]
+    probs_end=cfg.get('train_probabilities_end')
+    if probs_end is not None:
+        prob_span=cfg.get('train_probabilities_anneal_updates')
+        prob_progress=min(1.,step/max(1,prob_span-1)) if prob_span is not None else progress
+        probs=[p0+(float(p1)-p0)*prob_progress for p0,p1 in zip(probs,probs_end)]
+        total=sum(probs)
+        probs=[p/total for p in probs]
     return dict(critic_only=critic_only,stage='critic' if critic_only else 'full',
         learning_rates=dict(actor=actor,adapter=actor,layout=actor,critic=critic),
         entropy_coefficient=cfg['entropy_coefficient']+(cfg['entropy_coefficient_end']-cfg['entropy_coefficient'])*progress,
         strategic_entropy_coefficient=cfg['strategic_entropy_coefficient']+(cfg['strategic_entropy_coefficient_end']-cfg['strategic_entropy_coefficient'])*progress,
         reference_coefficient=0. if cfg['reference_coefficient']==0 else cfg['reference_coefficient']*(1-min(1.,step/cfg['reference_anneal_updates'])),
-        schedule_progress=progress)
+        train_probabilities=probs,schedule_progress=progress)
 
 
 def configure_update(model,optimizer,cfg,number):
@@ -309,6 +317,7 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
         effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups},
         effective_entropy_coefficient=cfg['entropy_coefficient'],effective_strategic_entropy_coefficient=cfg['strategic_entropy_coefficient'],
         effective_reference_coefficient=0. if cfg.get('critic_only') else cfg['reference_coefficient'],
+        effective_train_probabilities=list(cfg['train_probabilities']),
         transitions=len(flat),economy_actions=sum(r['kind']=='economy' for r in flat),layout_actions=sum(r['kind']=='layout' for r in flat),
         optimizer_steps=len(metrics),logical_minibatch=cfg['minibatch'],microbatch=cfg['microbatch'],
         epochs_completed=len(epoch_stats),epochs_planned=cfg['epochs'],samples_processed=len(flat)*len(epoch_stats),data_passes=len(epoch_stats),

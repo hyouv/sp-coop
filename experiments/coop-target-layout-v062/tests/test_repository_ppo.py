@@ -121,6 +121,24 @@ class RepositoryMathChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_config(dict(cfg,own_lp_weight=bad_w))
 
+    def test_hard_curriculum_config_validates_and_anneals_train_probabilities(self):
+        cfg=json.loads((ROOT/'config/ppo-coop-seat-bc10-stage2-local-hard.json').read_text(encoding='utf-8'))
+        validate_config(cfg)
+        self.assertEqual(cfg['train_modes'],['mode_multi_normal','mode_multi_hard'])
+        for n in (1,5,6):
+            p=repo.schedule(cfg,n)['train_probabilities']
+            self.assertAlmostEqual(p[0],0.8);self.assertAlmostEqual(p[1],0.2)
+        p_mid=repo.schedule(cfg,65)['train_probabilities']
+        self.assertAlmostEqual(p_mid[0],0.8-0.6*(59/119),places=6)
+        self.assertAlmostEqual(p_mid[1],0.2+0.6*(59/119),places=6)
+        for n in (125,150):
+            p_end=repo.schedule(cfg,n)['train_probabilities']
+            self.assertAlmostEqual(p_end[0],0.2);self.assertAlmostEqual(p_end[1],0.8)
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,train_probabilities_end=[0.5,0.6]))
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,train_probabilities_anneal_updates=0))
+
 
 class RepositoryLearningChecks(unittest.TestCase):
     @classmethod
@@ -363,6 +381,7 @@ class RepositoryLearningChecks(unittest.TestCase):
             self.assertEqual(updates[0]['grad_actor'],0.0)
             self.assertGreater(updates[1]['grad_actor'],0.0)
             self.assertEqual(updates[0]['credit_assignment'],'seat_local_plus_team_reward_v2')
+            self.assertEqual(updates[0]['effective_train_probabilities'],[0.8,0.2])
             self.assertAlmostEqual(updates[0]['rollout']['diagnostics']['mean_seat_lp_loss_gap'],0.5)
             _,restarted_opt,_,payload=load(run/'last.pt',f.catalog,'cpu')
             self.assertEqual(payload['extra']['update'],2)
