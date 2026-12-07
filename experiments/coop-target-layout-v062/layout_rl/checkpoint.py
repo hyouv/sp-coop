@@ -22,15 +22,15 @@ def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pendi
     torch.save(payload,temp)
     os.replace(temp,path)
 
-def load(path,catalog,device='cuda',restore_rng=False):
+def load(path,catalog,device='cuda',restore_rng=False,load_optimizer=True,optimizer_cfg=None):
     payload=torch.load(path,map_location='cpu',weights_only=False)
     if payload.get('schema')!=SCHEMA:raise ValueError('Only new target-layout checkpoints are compatible; old PPO resume is forbidden')
     if payload.get('action_schema')!='economy19+joint_roster_layout145/2':raise ValueError('Action schema mismatch')
     if payload.get('observation_schema')!='five-variable-inventory-views+layout_flag/2':raise ValueError('Observation schema mismatch')
     model=TargetPolicy(catalog,PolicyConfig.from_dict(payload['config'])).to(device)
     model.load_state_dict(payload['state_dict'],strict=True)
-    optimizer,groups=make_optimizer(model,payload['training_config'])
-    optimizer.load_state_dict(payload['optimizer'])
+    optimizer,groups=make_optimizer(model,optimizer_cfg if optimizer_cfg is not None else payload['training_config'])
+    if load_optimizer:optimizer.load_state_dict(payload['optimizer'])
     if restore_rng:
         state=payload['rng'];torch.set_rng_state(state['torch']);np.random.set_state(state['numpy']);random.setstate(state['python'])
         if state['cuda']:

@@ -26,7 +26,7 @@ def schedule(cfg,number):
         learning_rates=dict(actor=actor,adapter=actor,layout=actor,critic=critic),
         entropy_coefficient=cfg['entropy_coefficient']+(cfg['entropy_coefficient_end']-cfg['entropy_coefficient'])*progress,
         strategic_entropy_coefficient=cfg['strategic_entropy_coefficient']+(cfg['strategic_entropy_coefficient_end']-cfg['strategic_entropy_coefficient'])*progress,
-        reference_coefficient=cfg['reference_coefficient']*(1-min(1.,step/cfg['reference_anneal_updates'])),
+        reference_coefficient=0. if cfg['reference_coefficient']==0 else cfg['reference_coefficient']*(1-min(1.,step/cfg['reference_anneal_updates'])),
         schedule_progress=progress)
 
 

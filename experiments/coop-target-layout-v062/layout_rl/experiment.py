@@ -75,8 +75,9 @@ def validate_config(cfg):
         if cfg.get('layout_ppo_mode') not in (None,'sequence','per_operator'):raise ValueError('layout_ppo_mode')
         if cfg.get('layout_policy_weight') is not None and (not np.isfinite(cfg['layout_policy_weight']) or cfg['layout_policy_weight']<=0):raise ValueError('layout_policy_weight')
         if cfg['run_until_plateau'] or cfg['evaluation_temperature']!=0:raise ValueError('Repository recipe requires finite training and greedy evaluation')
-        for key in ('actor_lr_end','critic_warmup_lr','critic_lr_min','critic_lr_mult','reference_coefficient'):
+        for key in ('actor_lr_end','critic_warmup_lr','critic_lr_min','critic_lr_mult'):
             if not np.isfinite(cfg[key]) or cfg[key]<=0:raise ValueError(key)
+        if not np.isfinite(cfg['reference_coefficient']) or cfg['reference_coefficient']<0:raise ValueError('reference_coefficient')
     elif cfg.get('ppo_recipe') is not None:raise ValueError('Unknown PPO recipe')
     if cfg['reward']!=expected:raise ValueError('Reward changes require an explicit collector/GAE implementation change')
     if cfg.get('credit_assignment'):
@@ -109,47 +110,67 @@ def source_snapshot(output):
         hashes[str(rel)]=digest(dest)
     return hashes
 
-def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=None):
+def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=None,warm_restart=False):
     provenance=source_check();output=Path(output).resolve();checkpoint=Path(checkpoint).resolve()
+    if sum(bool(x) for x in (resume,fork,warm_restart))>1:raise ValueError('Resume, fork, and warm-restart are mutually exclusive')
+    if warm_restart and cfg.get('critic_initialization')=='zero_output_after_bc':
+        raise ValueError('Warm restart must preserve trained critic weights; remove critic_initialization=zero_output_after_bc')
     if resume:
         if checkpoint.parent!=output or not (output/'config.json').is_file():raise ValueError('Resume must use a checkpoint in the existing run')
     else:output.mkdir(parents=True,exist_ok=False)
-    model,optimizer,groups,payload=load(checkpoint,get_catalog(DATA),device,restore_rng=True)
+    if warm_restart:
+        model,optimizer,groups,payload=load(checkpoint,get_catalog(DATA),device,restore_rng=False,load_optimizer=False,optimizer_cfg=cfg)
+    else:
+        model,optimizer,groups,payload=load(checkpoint,get_catalog(DATA),device,restore_rng=True)
     oldcfg=payload['training_config']
-    # Runtime concurrency and the final update bound may change; optimization semantics may not.
-    mutable={'workers','min_batch','batch_ms','updates'}
-    if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end'}
-    if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
-    if fork and resume:raise ValueError('Fork and resume are mutually exclusive')
-    if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
+    if warm_restart:
+        if payload.get('config')!=cfg['model']:raise ValueError('Warm-restart model architecture differs from checkpoint')
+        if oldcfg.get('schema')!=cfg.get('schema'):raise ValueError('Warm-restart schema differs from checkpoint')
+        if payload['extra'].get('initialization')!=cfg.get('initialization'):raise ValueError('Warm-restart initialization lineage differs from checkpoint')
+    else:
+        # Runtime concurrency and the final update bound may change; optimization semantics may not.
+        mutable={'workers','min_batch','batch_ms','updates'}
+        if fork:mutable|={'policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end'}
+        if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
+        if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
     if cfg['initialization']=='bot600_bc_from_random':
         origin=payload.get('provenance',{}).get('bc_origin')
         if not origin or origin.get('rooms')!=600 or not origin.get('completed'):raise ValueError('Missing completed 600-room BC provenance')
         provenance['bc_origin']=origin
     from .performance import configure_performance
     configure_performance(model,cfg)
-    first=payload['extra']['update']+1;best=payload['extra']['best_score']
+    first=1 if warm_restart else payload['extra']['update']+1
+    best=None if warm_restart else payload['extra']['best_score']
+    evaluation_pending=False if warm_restart else bool(payload['extra'].get('evaluation_pending'))
     repository_recipe=cfg.get('ppo_recipe')=='repository-normal-v1'
     bc_reference=None
     if repository_recipe:
         if best is not None:best=tuple(best)
-        reference_path=ROOT/cfg['reference_checkpoint']
-        if digest(reference_path)!=cfg['reference_sha256']:raise ValueError('Frozen BC reference digest changed')
-        # Model construction must not advance the learner's checkpoint RNG stream.
-        with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.startswith('cuda') else []):
-            ref_payload=torch.load(reference_path,map_location='cpu',weights_only=False)
-            bc_reference=TargetPolicy(get_catalog(DATA),PolicyConfig.from_dict(ref_payload['config'])).to(device)
-            bc_reference.load_state_dict(ref_payload['state_dict'],strict=True)
-            configure_performance(bc_reference,cfg)
-            bc_reference.requires_grad_(False);bc_reference.eval()
-        provenance['frozen_bc_reference']=dict(path=str(reference_path),sha256=cfg['reference_sha256'])
-        del ref_payload
+        if cfg['reference_coefficient']>0:
+            reference_path=ROOT/cfg['reference_checkpoint']
+            if digest(reference_path)!=cfg['reference_sha256']:raise ValueError('Frozen BC reference digest changed')
+            # Model construction must not advance the learner's checkpoint RNG stream.
+            with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.startswith('cuda') else []):
+                ref_payload=torch.load(reference_path,map_location='cpu',weights_only=False)
+                bc_reference=TargetPolicy(get_catalog(DATA),PolicyConfig.from_dict(ref_payload['config'])).to(device)
+                bc_reference.load_state_dict(ref_payload['state_dict'],strict=True)
+                configure_performance(bc_reference,cfg)
+                bc_reference.requires_grad_(False);bc_reference.eval()
+            provenance['frozen_bc_reference']=dict(path=str(reference_path),sha256=cfg['reference_sha256'])
+            del ref_payload
+        else:
+            provenance['frozen_bc_reference']=None
+    if warm_restart:
+        provenance['performance']=cfg.get('performance',{})
+        provenance['warm_restart_origin']=dict(checkpoint=str(checkpoint),sha256=digest(checkpoint),source_update=payload['extra']['update'],
+            source_best_score=payload['extra'].get('best_score'),previous_provenance=payload.get('provenance'),
+            configuration_changes={k:dict(before=oldcfg.get(k),after=cfg.get(k)) for k in sorted(set(oldcfg)|set(cfg)) if oldcfg.get(k)!=cfg.get(k)})
     if fork:
         provenance['performance']=cfg.get('performance',{})
         provenance['fork_origin']=dict(checkpoint=str(checkpoint),sha256=digest(checkpoint),update=first-1,
             previous_provenance=payload.get('provenance'),configuration_changes={k:dict(before=oldcfg.get(k),after=v) for k,v in cfg.items() if oldcfg.get(k)!=v})
         best=None
-    if not (cfg.get('run_until_plateau') or cfg.get('continue_until_stopped')) and cfg['updates']<first and not payload['extra'].get('evaluation_pending'):raise ValueError('Requested final update is already complete')
+    if not (cfg.get('run_until_plateau') or cfg.get('continue_until_stopped')) and cfg['updates']<first and not evaluation_pending:raise ValueError('Requested final update is already complete')
     if not resume:
         provenance['source_snapshot']=source_snapshot(output)
         shutil.copy2(checkpoint,output/'starting_checkpoint.pt')
@@ -230,7 +251,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                             provenance=dict(provenance,reference_best=dict(path=str(reference_best),sha256=digest(reference_best))))
                     del reference,reference_optimizer,reference_payload
                 save(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
-            if payload['extra'].get('evaluation_pending'):
+            if evaluation_pending:
                 number=payload['extra']['update'];score=evaluate(pool,number)
                 if best is None or score>best:
                     best=score;save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
@@ -279,6 +300,11 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 if repository_recipe:reweight_rooms(episodes,room_results,cfg)
                 collection_memory=memory_check(cfg) if cfg.get('credit_assignment') else None
                 if cfg.get('credit_assignment'):rollout['diagnostics']=result_diagnostics(room_results,cfg)
+                rollout['by_mode']={m:dict(games=sum(r.get('mode')==m for r in room_results),
+                    wins=sum(bool(r.get('victory')) for r in room_results if r.get('mode')==m),
+                    hidden_reached=sum(bool(r.get('hidden_reached')) for r in room_results if r.get('mode')==m),
+                    hidden_cleared=sum(bool(r.get('hidden_cleared')) for r in room_results if r.get('mode')==m))
+                    for m in cfg['train_modes']}
                 progress(dict(phase='optimizing',update=number));start=time.perf_counter()
                 metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference)
                 if monitored:
@@ -319,6 +345,7 @@ def main():
     parser.add_argument('--device',default='cuda')
     parser.add_argument('--resume',action='store_true')
     parser.add_argument('--fork-from-checkpoint',action='store_true')
+    parser.add_argument('--warm-restart',action='store_true')
     parser.add_argument('--reference-best',type=Path)
     parser.add_argument('--updates',type=int)
     args=parser.parse_args()
@@ -329,6 +356,6 @@ def main():
     validate_config(cfg);configure(cfg['seed'])
     if args.device.startswith('cuda') and not torch.cuda.is_available():raise RuntimeError('CUDA unavailable')
     if args.command=='prepare':prepare(cfg,args.output,args.device)
-    else:train(cfg,args.output,args.checkpoint,args.device,args.resume,args.fork_from_checkpoint,args.reference_best)
+    else:train(cfg,args.output,args.checkpoint,args.device,args.resume,args.fork_from_checkpoint,args.reference_best,warm_restart=args.warm_restart)
 
 if __name__=='__main__':main()
