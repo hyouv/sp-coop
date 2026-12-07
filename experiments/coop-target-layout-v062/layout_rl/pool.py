@@ -83,6 +83,7 @@ def actor_worker(slot, conn, worker_priority, battle_audit, trace_dir):
                             rounds_passed=int(frame['roundsPassed']),boss=frame.get('bossId'),
                             hidden_reached=bool(frame.get('hiddenReached')),hidden_cleared=bool(frame.get('hiddenCleared')),
                             forced=forced,rejected=rejected,steps=steps,timeouts=len(penalized),
+                            timeouts_by_seat=[sum(1 for s,_ in penalized if s==i) for i in range(4)],
                             **reward_tracker.fields(),
                             **cooperation.fields(),
                             final_round=int(frame.get('round',global_round)),last_decision_phase=last_phase,
@@ -126,6 +127,7 @@ def actor_worker(slot, conn, worker_priority, battle_audit, trace_dir):
                         meta={'seat':seat,'round':rnd,'phase':frame['phase'],
                               **reward_tracker.fields(),
                               'progress':max(0,min(14,rnd-1)), 'timeouts':len(penalized),
+                              'timeouts_by_seat':[sum(1 for s,_ in penalized if s==i) for i in range(4)],
                               'forced':sum(forced),'steps':steps,'rejected':rejected,
                               'lp':sum(max(0,float(p['lp'])) for p in players),
                               'boss':frame['pub'].get('bossId'),'kind':'layout' if is_layout else 'economy'}

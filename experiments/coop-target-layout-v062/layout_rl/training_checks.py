@@ -39,14 +39,19 @@ class CooperationTracker:
 
 def result_diagnostics(results,cfg):
     from .inventory_codec import ACTION_TYPES
-    rw=cfg['reward'];divisor=cfg.get('local_penalty_divisor',1);components=Counter();bands=Counter();combos=Counter();actions=Counter();overlaps=[]
+    rw=cfg['reward'];divisor=cfg.get('local_penalty_divisor',1)
+    penalty_divisor=divisor*4 if cfg.get('credit_assignment')=='seat_local_plus_team_reward_v2' else divisor
+    components=Counter();bands=Counter();combos=Counter();actions=Counter();overlaps=[];lp_gaps=[]
     for result in results:
-        components.update(dict(prep=rw['prep_decision']*result.get('prep_decisions',0)/divisor,
-            forced=rw['forced_prep']*result.get('timeouts',0)/divisor,
-            repeat=rw['repeat_state']*result.get('repeat_states',0)/divisor,
+        components.update(dict(prep=rw['prep_decision']*result.get('prep_decisions',0)/penalty_divisor,
+            forced=rw['forced_prep']*result.get('timeouts',0)/penalty_divisor,
+            repeat=rw['repeat_state']*result.get('repeat_states',0)/penalty_divisor,
             progress=rw['round_progress']*min(14,result.get('rounds_passed',0)),
             lp=rw['lp_loss_fraction']*result.get('team_lp_loss_fraction',0),
             terminal=rw['victory'] if result['victory'] else rw['failure'],hidden=rw['hidden_clear']*result['hidden_cleared']))
+        if result.get('seat_lp_loss_fractions'):
+            fr=[float(x) for x in result['seat_lp_loss_fractions']]
+            lp_gaps.append(max(fr)-min(fr))
         chosen=result.get('bands_by_seat') or []
         bands.update(x for x in chosen if x);combos['|'.join(str(x) for x in chosen)]+=1
         for counts in result.get('model_action_types_by_seat',[]):
@@ -59,6 +64,7 @@ def result_diagnostics(results,cfg):
         duplicate_band_rooms=sum(len([b for b in r.get('bands_by_seat',[]) if b])>len(set(b for b in r.get('bands_by_seat',[]) if b)) for r in results),
         action_counts=dict(actions),action_fraction={k:v/max(1,total_actions) for k,v in actions.items()},
         mean_pair_purchase_jaccard=sum(overlaps)/len(overlaps) if overlaps else None,
+        mean_seat_lp_loss_gap=sum(lp_gaps)/len(lp_gaps) if lp_gaps else None,
         overlap_interpretation='Shared purchases are a diagnostic, not proof of harmful competition; no diversity reward is applied.')
 
 

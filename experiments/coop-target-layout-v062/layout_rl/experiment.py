@@ -81,7 +81,15 @@ def validate_config(cfg):
     elif cfg.get('ppo_recipe') is not None:raise ValueError('Unknown PPO recipe')
     if cfg['reward']!=expected:raise ValueError('Reward changes require an explicit collector/GAE implementation change')
     if cfg.get('credit_assignment'):
-        if cfg['credit_assignment']!='seat_shared_room_reward_v1' or cfg.get('local_penalty_divisor')!=4:raise ValueError('Unsupported multiplayer credit/reward scale')
+        ca=cfg['credit_assignment']
+        if ca=='seat_shared_room_reward_v1':
+            if cfg.get('local_penalty_divisor')!=4:raise ValueError('Unsupported multiplayer credit/reward scale')
+        elif ca=='seat_local_plus_team_reward_v2':
+            if cfg.get('local_penalty_divisor',1)!=1:raise ValueError('seat_local_plus_team_reward_v2 requires local_penalty_divisor=1')
+            own_lp_weight=cfg.get('own_lp_weight',0.5)
+            if not isinstance(own_lp_weight,(int,float)) or not np.isfinite(own_lp_weight) or not 0<=own_lp_weight<=1:
+                raise ValueError('own_lp_weight')
+        else:raise ValueError('Unsupported multiplayer credit/reward scale')
         if cfg.get('minimum_available_ram_gib',0)<=0:raise ValueError('Expected an available-RAM guard')
         if any(not isinstance(n,int) or n<1 for n in cfg.get('early_eval_updates',[])):raise ValueError('Invalid early evaluation schedule')
 
