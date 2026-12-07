@@ -134,10 +134,23 @@ class RepositoryMathChecks(unittest.TestCase):
         for n in (125,150):
             p_end=repo.schedule(cfg,n)['train_probabilities']
             self.assertAlmostEqual(p_end[0],0.2);self.assertAlmostEqual(p_end[1],0.8)
+        self.assertAlmostEqual(cfg['entropy_coefficient'],0.003)
+        self.assertAlmostEqual(cfg['entropy_coefficient_end'],0.0015)
+        self.assertAlmostEqual(cfg['strategic_entropy_multiplier'],3.0)
+        self.assertAlmostEqual(cfg['strategic_entropy_coefficient'],0.0015)
+        self.assertAlmostEqual(cfg['strategic_entropy_coefficient_end'],0.0008)
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,train_probabilities_end=[0.5,0.6]))
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,train_probabilities_anneal_updates=0))
+
+    def test_level_up_is_strategic_action_type(self):
+        from layout_rl.inventory_codec import TYPE_LEVEL_UP,TYPE_BUY,TYPE_REFRESH
+        self.assertIn(TYPE_LEVEL_UP,repo.STRATEGIC_ACTION_TYPES)
+        self.assertTrue(repo.strategic(dict(kind='economy',phase='PREP',a_type=TYPE_LEVEL_UP)))
+        self.assertFalse(repo.strategic(dict(kind='economy',phase='PREP',a_type=TYPE_BUY)))
+        self.assertFalse(repo.strategic(dict(kind='economy',phase='PREP',a_type=TYPE_REFRESH)))
+        self.assertFalse(repo.strategic(dict(kind='layout',phase='PREP',a_type=TYPE_LEVEL_UP)))
 
 
 class RepositoryLearningChecks(unittest.TestCase):

@@ -8,7 +8,10 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 from . import runtime
-from stronghold_rl.rollout import STRATEGIC_ACTION_TYPES
+from stronghold_rl.rollout import STRATEGIC_ACTION_TYPES as _BASE_STRATEGIC_ACTION_TYPES
+from .inventory_codec import TYPE_LEVEL_UP
+
+STRATEGIC_ACTION_TYPES = _BASE_STRATEGIC_ACTION_TYPES | frozenset({TYPE_LEVEL_UP})
 
 RECIPE='repository-normal-v1'
 OPENING=(14,16,17)
