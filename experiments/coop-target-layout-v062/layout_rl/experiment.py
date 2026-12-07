@@ -46,7 +46,12 @@ def validate_config(cfg):
     if cfg.get('schema')!='target-layout-training/1' or cfg.get('initialization') not in ('random_all','bot600_bc_from_random'):raise ValueError('Unsupported initialization lineage')
     if cfg['training_temperature']!=1 or cfg['break_cycles'] or cfg['cuda_graphs']:raise ValueError('Unsupported sampling or execution change')
     if cfg['model']['dropout']!=0:raise ValueError('PPO probability recomputation requires dropout=0')
-    if len(cfg['train_modes'])!=len(cfg['train_probabilities']) or not np.isclose(sum(cfg['train_probabilities']),1):raise ValueError('Invalid training mixture')
+    if len(cfg['train_modes'])!=len(cfg['train_probabilities']) or any(not np.isfinite(p) or p<0 for p in cfg['train_probabilities']) or not np.isclose(sum(cfg['train_probabilities']),1):raise ValueError('Invalid training mixture')
+    if cfg.get('train_probabilities_end') is not None:
+        end_p=cfg['train_probabilities_end']
+        if len(end_p)!=len(cfg['train_modes']) or any(not np.isfinite(p) or p<0 for p in end_p) or not np.isclose(sum(end_p),1):raise ValueError('Invalid training end mixture')
+    if cfg.get('train_probabilities_anneal_updates') is not None:
+        if not isinstance(cfg['train_probabilities_anneal_updates'],int) or cfg['train_probabilities_anneal_updates']<1:raise ValueError('train_probabilities_anneal_updates')
     for k in ('workers','min_batch','episodes_per_update','updates','epochs','minibatch','eval_every','eval_episodes_per_mode','prep_cap'):
         if not isinstance(cfg[k],int) or cfg[k]<1:raise ValueError(k)
     if cfg['min_batch']>cfg['workers']:raise ValueError('min_batch exceeds workers')
@@ -295,9 +300,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     memory_check(cfg)
                 before_parameters=parameter_sample(model) if monitored else None
                 rng=np.random.default_rng(cfg['seed']+number)
-                modes=rng.choice(cfg['train_modes'],size=cfg['episodes_per_update'],p=cfg['train_probabilities'])
+                modes=rng.choice(cfg['train_modes'],size=cfg['episodes_per_update'],p=update_cfg['train_probabilities'])
                 cases=[dict(mode=str(m),seed=cfg['train_seed_base']+number*1000+i,split='train',update=number) for i,m in enumerate(modes)]
                 progress(dict(phase='collecting',update=number,stage=update_cfg.get('stage','full'),
+                    train_probabilities=update_cfg['train_probabilities'],
                     effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
                 if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats()
                 def collection_progress(x):
