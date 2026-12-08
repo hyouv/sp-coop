@@ -42,12 +42,15 @@ def result_diagnostics(results,cfg):
     rw=cfg['reward'];divisor=cfg.get('local_penalty_divisor',1)
     penalty_divisor=divisor*4 if cfg.get('credit_assignment')=='seat_local_plus_team_reward_v2' else divisor
     components=Counter();bands=Counter();combos=Counter();actions=Counter();overlaps=[];lp_gaps=[]
+    from .repository_ppo import progress_reward
     for result in results:
+        boss_r=float(rw.get('boss_damage',0.))*max(0.,min(1.,float(result.get('boss_damage_ratio') or 0.)))
         components.update(dict(prep=rw['prep_decision']*result.get('prep_decisions',0)/penalty_divisor,
             forced=rw['forced_prep']*result.get('timeouts',0)/penalty_divisor,
             repeat=rw['repeat_state']*result.get('repeat_states',0)/penalty_divisor,
-            progress=rw['round_progress']*min(14,result.get('rounds_passed',0)),
+            progress=progress_reward(0,min(14,result.get('rounds_passed',0)),rw),
             lp=rw['lp_loss_fraction']*result.get('team_lp_loss_fraction',0),
+            boss_damage=boss_r,
             terminal=rw['victory'] if result['victory'] else rw['failure'],hidden=rw['hidden_clear']*result['hidden_cleared']))
         if result.get('seat_lp_loss_fractions'):
             fr=[float(x) for x in result['seat_lp_loss_fractions']]

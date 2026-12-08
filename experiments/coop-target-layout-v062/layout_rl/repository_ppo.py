@@ -88,13 +88,21 @@ def advantages(episodes,cfg):
     return flat,adv,torch.tensor(returns,dtype=torch.float32)
 
 
+def progress_reward(prev_progress,next_progress,rw):
+    if next_progress<=prev_progress:return 0.
+    base=float(rw['round_progress'])
+    late=float(rw.get('late_round_progress',base))
+    late_start=int(rw.get('late_round_start',7))
+    return sum(late if r>=late_start else base for r in range(prev_progress+1,next_progress+1))
+
+
 def reweight_rooms(episodes,results,cfg):
     """Apply the repository reward constants to complete four-seat trajectories.
 
     In seat_shared_room_reward_v1, all rewards flow through one room timeline.
     In seat_local_plus_team_reward_v2, personal prep/forced/repeat penalties hit
     only the triggering seat (1x) and LP loss is split between own_lp_weight and
-    team_lp_loss_fraction while progress/terminal/hidden remain shared.
+    team_lp_loss_fraction while progress, boss_damage, terminal, and hidden remain shared.
     """
     if len(episodes)!=len(results):raise ValueError('Room/result pairing mismatch')
     rw=cfg['reward']
@@ -103,13 +111,17 @@ def reweight_rooms(episodes,results,cfg):
     divisor=cfg.get('local_penalty_divisor',1)
     own_lp_weight=float(cfg.get('own_lp_weight',0.5))
     team_lp_weight=1.0-own_lp_weight
+    boss_dmg_coef=float(rw.get('boss_damage',0.))
     for ep,result in zip(episodes,results):
         if not ep or not ep[-1]['done']:raise ValueError('Incomplete room')
+        boss_dmg_ratio=max(0.,min(1.,float(result.get('boss_damage_ratio') or 0.)))
         for i,tr in enumerate(ep):
             final=i==len(ep)-1
             nxt=result if final else ep[i+1]
             progress=min(14,result['rounds_passed']) if final else nxt['progress']
             delta=max(0,progress-tr['progress'])
+            prog_r=progress_reward(tr['progress'],progress,rw)
+            boss_r=(boss_dmg_coef*boss_dmg_ratio) if (final and boss_dmg_coef>0.) else 0.
             delta_team_lp=max(0.,float(nxt['team_lp_loss_fraction'])-float(tr['team_lp_loss_fraction']))
             if is_v2:
                 seat=tr.get('seat')
@@ -121,8 +133,9 @@ def reweight_rooms(episodes,results,cfg):
                 delta_repeats=[max(0,int(nxt['repeat_states_by_seat'][s])-int(tr['repeat_states_by_seat'][s])) for s in range(4)]
                 delta_seat_lp=[max(0.,float(nxt['seat_lp_loss_fractions'][s])-float(tr['seat_lp_loss_fractions'][s])) for s in range(4)]
                 shared_components=dict(
-                    progress=rw['round_progress']*delta,
+                    progress=prog_r,
                     team_lp=team_lp_weight*rw['lp_loss_fraction']*delta_team_lp,
+                    boss_damage=boss_r,
                     terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
                     hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
                 shared_reward=sum(shared_components.values())
@@ -140,16 +153,18 @@ def reweight_rooms(episodes,results,cfg):
                     forced=avg_private['forced'],repeat=avg_private['repeat'],
                     lp=avg_private['own_lp']+shared_components['team_lp'],
                     own_lp=avg_private['own_lp'],team_lp=shared_components['team_lp'],
+                    boss_damage=shared_components['boss_damage'],
                     terminal=shared_components['terminal'],hidden=shared_components['hidden'])
                 tr.update(reward=shared_reward+sum(seat_rewards)/4,reward_components=components,
                     shared_reward=shared_reward,seat_rewards=seat_rewards,seat_reward_components=seat_components,
                     round_end=delta>0,discount=rw['round_discount']**delta)
             else:
                 components=dict(prep=(rw['prep_decision'] if tr['phase']=='PREP' else 0.)/divisor,
-                    progress=rw['round_progress']*delta,
+                    progress=prog_r,
                     forced=rw['forced_prep']*max(0,nxt['timeouts']-tr['timeouts'])/divisor,
                     repeat=rw['repeat_state']*max(0,nxt['repeat_states']-tr['repeat_states'])/divisor,
                     lp=rw['lp_loss_fraction']*delta_team_lp,
+                    boss_damage=boss_r,
                     terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
                     hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
                 tr.update(reward=sum(components.values()),reward_components=components,round_end=delta>0,

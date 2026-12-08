@@ -7,6 +7,13 @@ class RewardTracker:
         self.initial={};self.previous={};self.round=None
         self.loss_fraction=0.;self.seat_loss_fractions=[0.,0.,0.,0.]
         self.repeats=0;self.repeats_by_seat=[0,0,0,0];self.seen=set()
+        self.max_shop_levels=[1,1,1,1]
+
+    def _accrue_shop_levels(self,players):
+        for p in players:
+            s=int(p['seat'])
+            lv=int(p.get('shopLevel',1) or 1)
+            if 0<=s<4 and lv>self.max_shop_levels[s]:self.max_shop_levels[s]=lv
 
     def _accrue_lp(self,players):
         total_delta=0.
@@ -19,6 +26,7 @@ class RewardTracker:
 
     def observe(self,frame,*,decision=False,is_layout=False):
         rnd=int(frame['pub']['round'])
+        self._accrue_shop_levels(frame['pub']['players'])
         players={int(p['seat']):max(0.,float(p['lp'])) for p in frame['pub']['players']}
         for seat,lp in players.items():
             if lp>0 and seat not in self.initial:self.initial[seat]=lp
@@ -38,11 +46,13 @@ class RewardTracker:
 
     def fields(self):
         return dict(repeat_states=self.repeats,repeat_states_by_seat=list(self.repeats_by_seat),
-            team_lp_loss_fraction=self.loss_fraction,seat_lp_loss_fractions=list(self.seat_loss_fractions))
+            team_lp_loss_fraction=self.loss_fraction,seat_lp_loss_fractions=list(self.seat_loss_fractions),
+            max_shop_levels_by_seat=list(self.max_shop_levels))
 
     def terminal(self,snapshot):
         """Read authoritative final public LP, including loss on the final round."""
         if snapshot is None:raise ValueError('Missing final public LP snapshot')
+        self._accrue_shop_levels(snapshot['players'])
         players={int(p['seat']):max(0.,float(p['lp'])) for p in snapshot['players']}
         self._accrue_lp(players)
         self.previous=players
