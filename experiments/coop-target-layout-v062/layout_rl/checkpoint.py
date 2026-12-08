@@ -37,5 +37,11 @@ def load(path,catalog,device='cuda',restore_rng=False,load_optimizer=True,optimi
         state=payload['rng'];torch.set_rng_state(state['torch']);np.random.set_state(state['numpy']);random.setstate(state['python'])
         if state['cuda']:
             if not torch.cuda.is_available():raise RuntimeError('CUDA RNG checkpoint requires CUDA for exact resume')
-            torch.cuda.set_rng_state_all(state['cuda'])
+            n_dev=torch.cuda.device_count()
+            cuda_states=state['cuda']
+            if len(cuda_states)==n_dev:
+                torch.cuda.set_rng_state_all(cuda_states)
+            else:
+                for idx in range(min(n_dev,len(cuda_states))):
+                    torch.cuda.set_rng_state(cuda_states[idx],idx)
     return model,optimizer,groups,payload
