@@ -144,8 +144,8 @@ class RepositoryMathChecks(unittest.TestCase):
         self.assertAlmostEqual(cfg['reward']['late_round_progress'],0.10)
         self.assertEqual(cfg['reward']['late_round_start'],7)
         self.assertAlmostEqual(cfg['reward']['boss_damage'],0.6)
-        self.assertAlmostEqual(cfg['reward']['shop_level_5'],0.06)
-        self.assertAlmostEqual(cfg['reward']['shop_level_6'],0.04)
+        self.assertAlmostEqual(cfg['reward']['shop_level_5'],0.0)
+        self.assertAlmostEqual(cfg['reward']['shop_level_6'],0.0)
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,train_probabilities_end=[0.5,0.6]))
         with self.assertRaises(ValueError):
