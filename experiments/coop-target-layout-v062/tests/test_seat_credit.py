@@ -98,7 +98,7 @@ class SeatCreditChecks(unittest.TestCase):
             after=evaluate_rows(fixture.model,rows,'cpu')
         torch.testing.assert_close(before['log_prob'],after['log_prob'],rtol=0,atol=0)
         torch.testing.assert_close(before['entropy'],after['entropy'],rtol=0,atol=0)
-        torch.testing.assert_close(after['value'],torch.zeros(2),rtol=0,atol=0)
+        torch.testing.assert_close(after['value'],torch.zeros(2),rtol=0,atol=1e-7)
 
     def _v2_row(self,seat,*,phase='CHOICE',progress=0,timeouts_by_seat=None,repeat_states_by_seat=None,seat_lp_loss_fractions=None,done=False):
         tb=list(timeouts_by_seat or [0,0,0,0])

@@ -1,5 +1,6 @@
 """Shared economy policy plus a complete-target autoregressive layout head."""
 from __future__ import annotations
+from contextlib import nullcontext
 import math
 import numpy as np
 import torch
@@ -13,6 +14,9 @@ from stronghold_rl.model import PolicyConfig, amp_autocast
 
 STASH=144
 DIRS=('RIGHT','UP','LEFT','DOWN')
+
+def _fp32_layout_ctx(t):
+    return torch.amp.autocast('cuda',enabled=False) if t.device.type=='cuda' else nullcontext()
 
 def _tiles_to_bitmask(tiles):
     mask=0
@@ -237,8 +241,9 @@ class TargetPolicy(CoopPolicy):
             return dict(rows=rows,lengths=lengths,max_steps=0,values_list=values_list)
         stage_cpu=cat[:,2,CAT_STAGE].long().clamp(0,self._cpu_geom_table.shape[0]-1).cpu().numpy()
         boss_cpu=(cont[:,2,7]>0.5).long().cpu().numpy()
-        with amp_autocast(device,bf16):
-            keys,hidden=self._layout_context(h)
+        with _fp32_layout_ctx(h):
+            h32=h.float()
+            keys,hidden=self._layout_context(h32)
             source_cpu=torch.zeros((b,max_steps),dtype=torch.long)
             entity_cpu=torch.zeros((b,max_steps),dtype=torch.long)
             kind_cpu=torch.zeros((b,max_steps),dtype=torch.long)
@@ -247,7 +252,7 @@ class TargetPolicy(CoopPolicy):
                     source_cpu[i,step]=item['source'];entity_cpu[i,step]=item['entity'];kind_cpu[i,step]=item['kind']
             source_dev=source_cpu.to(h.device);entity_dev=entity_cpu.to(h.device);kind_dev=kind_cpu.to(h.device)
             b_idx=torch.arange(b,device=h.device)[:,None]
-            units=self.layout_unit(h[b_idx,source_dev]+self.entity_emb(entity_dev)+self.layout_kind(kind_dev))
+            units=self.layout_unit(h32[b_idx,source_dev]+self.entity_emb(entity_dev)+self.layout_kind(kind_dev))
         return dict(rows=rows,lengths=lengths,max_steps=max_steps,values_list=values_list,
             keys_cpu=keys.float().cpu(),hidden_cpu=hidden.float().cpu(),units_cpu=units.float().cpu(),
             entity_cpu=entity_cpu.numpy(),stage_cpu=stage_cpu,boss_cpu=boss_cpu,
@@ -337,8 +342,9 @@ class TargetPolicy(CoopPolicy):
         rows=[expand_spec(s,self.catalog) for s in specs]
         used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows];step_lps=[[] for _ in rows]
         lengths=[len(x) for x in rows];b=len(rows);max_steps=max(lengths,default=0)
-        with amp_autocast(device,bf16):
-            keys,hidden=self._layout_context(h)
+        with _fp32_layout_ctx(h):
+            h32=h.float()
+            keys,hidden=self._layout_context(h32)
             stage_idx,is_boss=self._layout_stage_boss(cat_dev,cont_dev)
             tile_occ=torch.zeros((b,36,self.layout_width),dtype=keys.dtype,device=h.device)
             lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp)
@@ -353,7 +359,7 @@ class TargetPolicy(CoopPolicy):
                     if step<len(r):cpu_mask[i]=choice_mask(r[step],specs[i],used[i],ops[i])
                     else:cpu_mask[i,STASH]=True
                 mask=torch.from_numpy(cpu_mask).to(h.device)
-                unit=self.layout_unit(h[ar,source]+self.entity_emb(entity)+self.layout_kind(kind))
+                unit=self.layout_unit(h32[ar,source]+self.entity_emb(entity)+self.layout_kind(kind))
                 geom_step=self.range_geom_table[stage_idx,is_boss,self.entity_range_idx[entity]]
                 logits=self._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
                 raw=logits.float().masked_fill(~mask,-1e9);logs=F.log_softmax(raw,-1)
@@ -386,27 +392,29 @@ class TargetPolicy(CoopPolicy):
 
     def evaluate_layout(self,cat,cont,valid,records):
         h=self.encode_tokens(cat,cont,valid);value=self.predict_values(h[:,1]).clone()
-        keys,hidden=self._layout_context(h);device=h.device;b=len(records)
-        stage_idx,is_boss=self._layout_stage_boss(cat,cont)
-        tile_occ=torch.zeros((b,36,self.layout_width),dtype=keys.dtype,device=device)
-        lengths=[len(r['choices']) for r in records]
-        lp=torch.zeros(b,device=device);entropy=torch.zeros_like(lp)
-        ar=torch.arange(b,device=device)
-        for step in range(max(lengths,default=0)):
-            active=torch.tensor([step<n for n in lengths],device=device)
-            fields={k:torch.tensor([int(r[k][step]) if step<lengths[i] else (STASH if k=='choices' else 0)
-                for i,r in enumerate(records)],device=device) for k in ('source','entity','kind','choices')}
-            mask=torch.zeros((b,145),dtype=torch.bool,device=device);mask[:,STASH]=True
-            for i,r in enumerate(records):
-                if step<lengths[i]:mask[i]=r['masks'][step].to(device)
-            unit=self.layout_unit(h[ar,fields['source']]+self.entity_emb(fields['entity'])+self.layout_kind(fields['kind']))
-            geom_step=self.range_geom_table[stage_idx,is_boss,self.entity_range_idx[fields['entity']]]
-            logits=self._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
-            logs=F.log_softmax(logits.float().masked_fill(~mask,-1e9),-1)
-            selected=fields['choices']
-            if not mask.gather(1,selected[:,None]).all():raise ValueError('Stored layout choice violates its rollout mask')
-            lp=lp+logs.gather(1,selected[:,None]).squeeze(1)*active
-            entropy=entropy-(logs*logs.exp()).sum(-1)*active
-            hidden,tile_occ=self._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
+        with _fp32_layout_ctx(h):
+            h32=h.float()
+            keys,hidden=self._layout_context(h32);device=h.device;b=len(records)
+            stage_idx,is_boss=self._layout_stage_boss(cat,cont)
+            tile_occ=torch.zeros((b,36,self.layout_width),dtype=keys.dtype,device=device)
+            lengths=[len(r['choices']) for r in records]
+            lp=torch.zeros(b,device=device);entropy=torch.zeros_like(lp)
+            ar=torch.arange(b,device=device)
+            for step in range(max(lengths,default=0)):
+                active=torch.tensor([step<n for n in lengths],device=device)
+                fields={k:torch.tensor([int(r[k][step]) if step<lengths[i] else (STASH if k=='choices' else 0)
+                    for i,r in enumerate(records)],device=device) for k in ('source','entity','kind','choices')}
+                mask=torch.zeros((b,145),dtype=torch.bool,device=device);mask[:,STASH]=True
+                for i,r in enumerate(records):
+                    if step<lengths[i]:mask[i]=r['masks'][step].to(device)
+                unit=self.layout_unit(h32[ar,fields['source']]+self.entity_emb(fields['entity'])+self.layout_kind(fields['kind']))
+                geom_step=self.range_geom_table[stage_idx,is_boss,self.entity_range_idx[fields['entity']]]
+                logits=self._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
+                logs=F.log_softmax(logits.float().masked_fill(~mask,-1e9),-1)
+                selected=fields['choices']
+                if not mask.gather(1,selected[:,None]).all():raise ValueError('Stored layout choice violates its rollout mask')
+                lp=lp+logs.gather(1,selected[:,None]).squeeze(1)*active
+                entropy=entropy-(logs*logs.exp()).sum(-1)*active
+                hidden,tile_occ=self._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
         # Zero-choice layouts still have a valid value loss and exactly zero policy log probability.
         return dict(log_prob=lp,entropy=entropy/torch.tensor(lengths,device=device).clamp_min(1),value=value)

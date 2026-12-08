@@ -4,6 +4,7 @@ The layout recurrence and losses are unchanged. All fixed teacher fields and
 masks are validated on CPU once, instead of copied/synchronized per entity.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import math
 import torch
 from torch.nn import functional as F
@@ -79,23 +80,25 @@ def evaluate_prepared(model,batch,*,compute_value=True):
             out['full_entropy']=out['entropy']
             out['entropy']=out['type_ent']+out['band_ent']+.5*out['src_ent']+.15*out['tgt_ent']+.15*out['opt_ent']
         else:
-            keys,hidden=model._layout_context(h);record=t['layout'];b=len(h);steps=len(record['active'])
-            stage_idx,is_boss=model._layout_stage_boss(cat.index_select(0,indices),cont.index_select(0,indices))
-            tile_occ=torch.zeros((b,36,model.layout_width),dtype=keys.dtype,device=h.device)
-            lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp);step_lps=[]
-            if steps:
-                index=torch.arange(b,device=h.device)
-                units=model.layout_unit(h[index[None,:],record['source']]+model.entity_emb(record['entity'])+model.layout_kind(record['kind']))
-                for step in range(steps):
-                    active=record['active'][step];selected=record['choices'][step];unit=units[step]
-                    geom_step=model.range_geom_table[stage_idx,is_boss,model.entity_range_idx[record['entity'][step]]]
-                    logits=model._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
-                    logs=F.log_softmax(logits.float().masked_fill(~record['masks'][step],-1e9),-1)
-                    step_lp=logs.gather(1,selected[:,None]).squeeze(1)
-                    lp=lp+step_lp*active;step_lps.append(step_lp)
-                    entropy=entropy-(logs*logs.exp()).sum(-1)*active
-                    hidden,tile_occ=model._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
-            out=dict(log_prob=lp,entropy=entropy/record['lengths'].clamp_min(1),value=value)
+            with (torch.amp.autocast('cuda',enabled=False) if h.device.type=='cuda' else nullcontext()):
+                h32=h.float()
+                keys,hidden=model._layout_context(h32);record=t['layout'];b=len(h32);steps=len(record['active'])
+                stage_idx,is_boss=model._layout_stage_boss(cat.index_select(0,indices),cont.index_select(0,indices))
+                tile_occ=torch.zeros((b,36,model.layout_width),dtype=keys.dtype,device=h32.device)
+                lp=torch.zeros(b,device=h32.device);entropy=torch.zeros_like(lp);step_lps=[]
+                if steps:
+                    index=torch.arange(b,device=h32.device)
+                    units=model.layout_unit(h32[index[None,:],record['source']]+model.entity_emb(record['entity'])+model.layout_kind(record['kind']))
+                    for step in range(steps):
+                        active=record['active'][step];selected=record['choices'][step];unit=units[step]
+                        geom_step=model.range_geom_table[stage_idx,is_boss,model.entity_range_idx[record['entity'][step]]]
+                        logits=model._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
+                        logs=F.log_softmax(logits.float().masked_fill(~record['masks'][step],-1e9),-1)
+                        step_lp=logs.gather(1,selected[:,None]).squeeze(1)
+                        lp=lp+step_lp*active;step_lps.append(step_lp)
+                        entropy=entropy-(logs*logs.exp()).sum(-1)*active
+                        hidden,tile_occ=model._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
+                out=dict(log_prob=lp,entropy=entropy/record['lengths'].clamp_min(1),value=value)
             out['full_entropy']=out['entropy']
             layout_steps=dict(indices=indices.to(h.device),
                 step_log_probs=torch.stack(step_lps) if step_lps else lp.new_zeros((0,b)),
