@@ -19,12 +19,18 @@ class CooperationTracker:
 
     def purchase(self,frame,action):
         if not isinstance(action,int):return None
-        actions=frame.get('actions') or []
-        if not 0<=action<len(actions):return None
-        selected=actions[action]
-        if selected.get('t')!='g.buy':return None
+        cactions=frame.get('cactions')
+        if isinstance(cactions,list) and 0<=action<len(cactions):
+            selected=cactions[action]
+            if not selected or selected[0]!=1:return None
+            slot=selected[1] if len(selected)>1 else None
+        else:
+            actions=frame.get('actions') or []
+            if not 0<=action<len(actions):return None
+            selected=actions[action]
+            if selected.get('t')!='g.buy':return None
+            slot=selected.get('slot')
         slots=(frame['own'].get('shop') or {}).get('slots') or []
-        slot=selected.get('slot')
         if not isinstance(slot,int) or not 0<=slot<len(slots) or not slots[slot]:return None
         return slots[slot].get('id')
 

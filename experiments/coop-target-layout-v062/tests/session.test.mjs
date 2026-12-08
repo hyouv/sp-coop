@@ -91,3 +91,15 @@ test('PREP masks all non-temp g.move while keeping temp moves, and layout deploy
   assert.equal(p.find(handOp.uid)?.area,'board');
   assert.equal(p.find(boardOp.uid)?.area,'hand');
 });
+
+test('compact mode emits cactions wire tuples omitting full actions while preserving step legality',t=>{
+  const s=new LayoutSession({headless:false});t.after(()=>s.dispose());
+  let f=s.reset(81000001,'mode_multi_hard',0,true);
+  assert.ok(Array.isArray(f.cactions)&&f.cactions.length>0);
+  assert.equal('actions' in f,false);
+  for(let i=0;f.phase!=='PREP'&&i<80;i++)f=s.step({decision_id:f.decision_id,policy_version:0,action_key:0});
+  assert.equal(f.phase,'PREP');
+  assert.ok(Array.isArray(f.cactions)&&f.cactions.length===s.frame.actions.length);
+  assert.equal('actions' in f,false);
+  assert.ok(!f.cactions.some(a=>a[0]===6||a[0]===19));
+});

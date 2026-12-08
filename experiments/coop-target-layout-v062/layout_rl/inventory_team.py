@@ -7,12 +7,12 @@ import numpy as np
 import torch
 from torch import nn
 
-from .inventory_codec import encode_frame_into, CONT_DIM, VALUE_CLS_IDX
+from .inventory_codec import _fill_features_numpy, CONT_DIM, VALUE_CLS_IDX
 from .inventory_policy import StrongholdPolicyNet, PolicyConfig, inventory_positions
 from .distributional import VALUE_BINS, VALUE_MIN, VALUE_MAX, expected_value
 
 
-def encode_team_into(frame,catalog,cat,cont,valid,prep):
+def encode_team_into(frame,catalog,cat,cont,valid,prep,*,own_encoded=None):
     n=cat.size//(4*12)
     cat=cat.reshape(4,n,12);cont=cont.reshape(4,n,CONT_DIM);valid=valid.reshape(4,n)
     seat=int(frame['seat'])
@@ -32,8 +32,13 @@ def encode_team_into(frame,catalog,cat,cont,valid,prep):
             coords[mate['playerId']]={int(u['uid']):u for u in mate['units']}
     for rel in range(4):
         s=(seat+rel)%4;p=players[s];own=own_by_seat[s]
-        mock={'phase':frame['phase'],'pub':frame['pub'],'own':own,'detail':detail_by_seat.get(s),'cactions':[[0]]}
-        encode_frame_into(mock,catalog,cat[rel],cont[rel],valid[rel],prep_steps=prep[s])
+        if rel==0 and own_encoded is not None:
+            np.copyto(cat[0],own_encoded[0])
+            np.copyto(cont[0],own_encoded[1])
+            np.copyto(valid[0],own_encoded[2])
+        else:
+            mock={'phase':frame['phase'],'pub':frame['pub'],'own':own,'detail':detail_by_seat.get(s)}
+            _fill_features_numpy(mock,catalog,cat[rel],cont[rel],valid[rel],prep[s])
         # Token 1 is a dedicated public relationship/status token in the small encoders.
         f=cont[rel,1];f[:]=0
         f[:12]=[1.,float(p['alive']),float(p.get('ready',False)),

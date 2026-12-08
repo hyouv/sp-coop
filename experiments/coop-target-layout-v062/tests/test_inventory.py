@@ -66,4 +66,25 @@ class FullInventoryChecks(unittest.TestCase):
         torch.testing.assert_close(torch.tensor(again['value']),torch.tensor(out['value']*2),atol=1e-5,rtol=1e-5)
         self.assertEqual(again['a_src'],out['a_src']*2)
 
+    def test_cactions_purchase_tracking_and_encode_team_reuse_parity(self):
+        from layout_rl.inventory_team import encode_team_into
+        from layout_rl.training_checks import CooperationTracker
+        f=copy.deepcopy(self.frame)
+        f['cactions']=[[0],[1,0]]
+        f['own']['shop']['slots']=[{'id':'chess_char_1_19_a','kind':'chess','sold':False,'price':2}]
+        tracker=CooperationTracker()
+        self.assertEqual(tracker.purchase(f,1),'chess_char_1_19_a')
+        self.assertIsNone(tracker.purchase(f,0))
+        # Parity between own_encoded reuse vs full 4-seat _fill_features_numpy path
+        n=121+max(0,len(f['own'].get('temp') or [])-5)
+        cat0=np.zeros((5*n,12),np.int32);cont0=np.zeros((5*n,36),np.float32);valid0=np.zeros(5*n,bool)
+        encode_frame(f,self.catalog)
+        from layout_rl.inventory_codec import encode_frame_into
+        encode_frame_into(f,self.catalog,cat0[:n],cont0[:n],valid0[:n],prep_steps=0)
+        encode_team_into(f,self.catalog,cat0[n:],cont0[n:],valid0[n:],[0]*4,own_encoded=None)
+        (cat1,cont1,valid1),_=encode_observation(f,self.catalog,[0]*4)
+        np.testing.assert_array_equal(cat1,cat0)
+        np.testing.assert_array_equal(cont1,cont0)
+        np.testing.assert_array_equal(valid1,valid0)
+
 if __name__=='__main__':unittest.main()
