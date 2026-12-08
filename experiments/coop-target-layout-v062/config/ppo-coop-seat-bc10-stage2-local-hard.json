@@ -100,7 +100,7 @@
     "round_discount": 0.97,
     "round_gae_lambda": 0.95
   },
-  "notes": "Stage-2 v2 outcome-only refinement from u40: shop_level_5/6 shaping disabled (0.0/0.0) to prune blind L6 rushes while retaining late-round progress (R7+ = 0.10) and boss_damage (0.6), heavy Hard mix ([0.3, 0.7] -> [0.2, 0.8] over 60 updates), actor LR 2.5e-5 -> 8e-6, 5-update critic warmup.",
+  "notes": "Stage-2 v2 outcome-only refinement with Hard/Abyss win policy upweighting (hard_win=4.0, hard_boss=1.5), fill-deployCap TargetLayout mask, late-round progress (R7+ = 0.10), boss_damage (0.6), shop_level_5/6 disabled (0.0), heavy Hard mix ([0.3, 0.7] -> [0.2, 0.8] over 60 updates), actor LR 2.5e-5 -> 8e-6, 5-update critic warmup.",
   "credit_assignment": "seat_local_plus_team_reward_v2",
   "local_penalty_divisor": 1,
   "own_lp_weight": 0.5,
@@ -120,5 +120,7 @@
     "reference_tokens_per_view": 133
   },
   "layout_ppo_mode": "per_operator",
-  "layout_policy_weight": 3.0
+  "layout_policy_weight": 3.0,
+  "hard_win_policy_weight": 4.0,
+  "hard_boss_policy_weight": 1.5
 }
