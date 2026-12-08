@@ -49,6 +49,7 @@ from stronghold_rl.catalog import (
     GameCatalog,
     get_catalog,
 )
+from .geometry import get_range_geometry
 
 # ---- Token layout constants ------------------------------------------------
 POLICY_CLS_IDX = 0
@@ -112,8 +113,8 @@ CAT_STAGE = 10
 CAT_DIR = 11
 NUM_CAT_FIELDS = 12
 
-# Per-token continuous features
-CONT_DIM = 28
+# Per-token continuous features (28 base + 8 board growth/tags & range-coverage geometry)
+CONT_DIM = 36
 
 # ---- Autoregressive action types -------------------------------------------
 ACTION_TYPES: tuple[str, ...] = (
@@ -877,6 +878,8 @@ def _fill_features_numpy(
     token_pos_class = cat.token_pos_class
     dir_to_idx = DIR_TO_IDX
     spatial_grid = cat.stage_spatial(stage_id, is_boss=is_boss)
+    geom_tables = get_range_geometry(cat)
+    stage_idx = cat.stage_to_idx.get(stage_id, 0)
     atk_scale, hp_scale, spd_scale = cat.enemy_scale(mode_id, max(1, rnd))
 
     stats_by_uid: dict[int, Mapping[str, Any]] = {}
@@ -1316,37 +1319,58 @@ def _fill_features_numpy(
                 rlen = len(st.get("range") or ())
             f[17] = float(rlen) / 20.0
 
-        # Non-board pieces (HAND/TEMP) have free cols [19..27]; BOARD uses [18..27] for spatial terrain!
-        if not on_board:
-            prog = p.get("progress")
-            if isinstance(prog, Mapping):
-                tot = max(1, int(prog.get("total") or 1))
-                f[19] = float(prog.get("current") or 0) / float(tot)
-            elif items:
-                best_pr = 0.0
-                for it in items:
-                    ipr = it.get("progress")
-                    if isinstance(ipr, Mapping):
-                        pr = float(ipr.get("current") or 0) / float(max(1, int(ipr.get("total") or 1)))
-                        if pr > best_pr:
-                            best_pr = pr
-                if best_pr > 0.0:
-                    f[19] = best_pr
-            stag = p.get("showTag")
-            if isinstance(stag, Sequence) and not isinstance(stag, (str, bytes)) and len(stag) > 0:
-                sv = float(stag[0] or 0)
-                if sv > 0.0:
-                    f[20] = log1p(sv) / 4.0
-            gtags = p.get("garrisonTags")
-            if isinstance(gtags, Mapping) and gtags:
-                gsum = 0.0
-                for vals in gtags.values():
-                    if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)) and len(vals) > 0:
-                        v0 = float(vals[0] or 0)
-                        if v0 > 0.0:
-                            gsum += v0
-                if gsum > 0.0:
-                    f[21] = log1p(gsum) / 5.0
+        # Growth/stacking progress, showTag, garrisonTags preserved on ALL pieces (board/hand/temp) in cols [28..30].
+        prog_val = 0.0
+        prog = p.get("progress")
+        if isinstance(prog, Mapping):
+            tot = max(1, int(prog.get("total") or 1))
+            prog_val = float(prog.get("current") or 0) / float(tot)
+        elif items:
+            best_pr = 0.0
+            for it in items:
+                ipr = it.get("progress")
+                if isinstance(ipr, Mapping):
+                    pr = float(ipr.get("current") or 0) / float(max(1, int(ipr.get("total") or 1)))
+                    if pr > best_pr:
+                        best_pr = pr
+            prog_val = best_pr
+        if prog_val > 0.0:
+            f[28] = prog_val
+
+        show_val = 0.0
+        stag = p.get("showTag")
+        if isinstance(stag, Sequence) and not isinstance(stag, (str, bytes)) and len(stag) > 0:
+            sv = float(stag[0] or 0)
+            if sv > 0.0:
+                show_val = log1p(sv) / 4.0
+                f[29] = show_val
+
+        garrison_val = 0.0
+        gtags = p.get("garrisonTags")
+        if isinstance(gtags, Mapping) and gtags:
+            gsum = 0.0
+            for vals in gtags.values():
+                if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)) and len(vals) > 0:
+                    v0 = float(vals[0] or 0)
+                    if v0 > 0.0:
+                        gsum += v0
+            if gsum > 0.0:
+                garrison_val = log1p(gsum) / 5.0
+                f[30] = garrison_val
+
+        if on_board:
+            cell = tok_idx - BOARD_OFFSET
+            if 0 <= cell < BOARD_TILES:
+                d_idx = dir_to_idx.get(p.get("dir", "RIGHT"), 0)
+                gf = geom_tables.tile_features(stage_idx, is_boss, int(cat_np[tok_idx, CAT_ENTITY]), cell, d_idx)
+                f[31:36] = gf[:5]
+        else:
+            if prog_val > 0.0:
+                f[19] = prog_val
+            if show_val > 0.0:
+                f[20] = show_val
+            if garrison_val > 0.0:
+                f[21] = garrison_val
             if im is not None:
                 if im.give_bond_idx >= 0 or im.can_give_bond:
                     f[22] = 1.0

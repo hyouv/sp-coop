@@ -154,7 +154,12 @@ export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrde
     Object.assign(cp,{players:pub.players,bossPairs:pub.bossPairs,teamLp:pub.teamLp,draft:pub.draft?{order:pub.draft.order,turn:pub.draft.turn,picks:pub.draft.picks,skipsLeft:pub.draft.skipsLeft}:null});
     if(pub.sp&&cp.sp)Object.assign(cp.sp,{order:pub.sp.order,turn:pub.sp.turn,picks:pub.sp.picks});
     return {pub:cp,own:compactOwn(own),phase,seat:ps.seat,actions,detail,decision_id:transaction,inventory_schema:'full-engine-inventory/1',
-      team:match.order.map(p=>({seat:p.seat,own:compactOwn(fullOwn(p))})),
+      team:match.order.map(p=>{
+        const td=(phase==='PREP'||phase==='SP_DRAFT')&&p.alive&&typeof match._unitStatsOf==='function'
+          ? {units:match._unitStatsOf(p).map(u=>({uid:u.uid,maxHp:u.maxHp,atk:u.atk,def:u.def,res:u.res,interval:u.interval,blockCnt:u.blockCnt,rangeLen:Array.isArray(u.range)?u.range.length:0}))}
+          : null;
+        return {seat:p.seat,own:compactOwn(fullOwn(p)),detail:td};
+      }),
       teamMeta:match.order.map(p=>({seat:p.seat,ready:!!p.ready,bossMate:match.bossMateView(p)}))};
   }
   function record(ps,action,doAction) {

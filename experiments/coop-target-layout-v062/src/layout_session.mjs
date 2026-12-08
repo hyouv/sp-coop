@@ -8,6 +8,14 @@ const {attachBattleAudit}=await import(pathToFileURL(path.join(SOURCE,'coop_loca
 const DIRS=['RIGHT','UP','LEFT','DOWN'];
 const cells=Array.from({length:36},(_,i)=>[9+Math.floor(i/9),2+i%9]);
 
+function compactTeamDetail(m,ps,phase) {
+  if(phase!=='PREP'&&phase!=='SP_DRAFT')return null;
+  if(!ps?.alive||typeof m._unitStatsOf!=='function')return null;
+  const units=m._unitStatsOf(ps);
+  if(!Array.isArray(units)||!units.length)return null;
+  return {units:units.map(u=>({uid:u.uid,maxHp:u.maxHp,atk:u.atk,def:u.def,res:u.res,interval:u.interval,blockCnt:u.blockCnt,rangeLen:Array.isArray(u.range)?u.range.length:0}))};
+}
+
 export function layoutSpec(match,ps) {
   const operators=[];
   for(const [key,p] of ps.board)if(p.kind==='chess') {
@@ -88,7 +96,7 @@ export class LayoutSession extends RoomSession {
     frame.pub.players=pub.players;frame.pub.bossPairs=pub.bossPairs;frame.pub.teamLp=pub.teamLp;
     frame.pub.draft=pub.draft?{order:pub.draft.order,turn:pub.draft.turn,picks:pub.draft.picks,skipsLeft:pub.draft.skipsLeft}:null;
     if(pub.sp&&frame.pub.sp)Object.assign(frame.pub.sp,{order:pub.sp.order,turn:pub.sp.turn,picks:pub.sp.picks});
-    frame.team=m.order.map(p=>({seat:p.seat,own:compactOwn(fullOwn(p))}));
+    frame.team=m.order.map(p=>({seat:p.seat,own:compactOwn(fullOwn(p)),detail:compactTeamDetail(m,p,frame.phase)}));
     frame.teamMeta=m.order.map(p=>({seat:p.seat,ready:!!p.ready,bossMate:m.bossMateView(p)}));
     frame.previous=previous;frame.layout_stats={...this.layoutStats};
     if(this.pending) {

@@ -3,8 +3,10 @@ import zlib
 import numpy as np
 import torch
 
+from .inventory_codec import CONT_DIM
+
 FIELDS = ('cat_ids', 'cont_feats', 'valid_mask')
-BYTES_PER_TOKEN = 12 * 2 + 28 * 4 + 1
+BYTES_PER_TOKEN = 12 * 2 + CONT_DIM * 4 + 1
 
 
 def pack_rollout_observation(cat, cont, valid):
@@ -13,7 +15,7 @@ def pack_rollout_observation(cat, cont, valid):
               cont.to(torch.float32).contiguous().numpy(),
               valid.to(torch.bool).contiguous().numpy())
     n = len(arrays[0])
-    if n % 5 or tuple(a.shape for a in arrays) != ((n, 12), (n, 28), (n,)):
+    if n % 5 or tuple(a.shape for a in arrays) != ((n, 12), (n, CONT_DIM), (n,)):
         raise ValueError('Invalid five-view rollout observation shape')
     return n, zlib.compress(b''.join(a.tobytes() for a in arrays), level=1)
 
@@ -25,9 +27,11 @@ def unpack_rollout_observation(packed):
         raise ValueError('Corrupt rollout observation shape or length')
     # Each NumPy view owns a reference to this writable bytearray. No persistent
     # decompressed copy is cached in the trajectory, and no features are rounded.
+    cont_offset = n * 24
+    valid_offset = cont_offset + n * CONT_DIM * 4
     arrays = (np.frombuffer(raw, np.int16, count=n*12).reshape(n, 12),
-              np.frombuffer(raw, np.float32, count=n*28, offset=n*24).reshape(n, 28),
-              np.frombuffer(raw, np.bool_, count=n, offset=n*136))
+              np.frombuffer(raw, np.float32, count=n*CONT_DIM, offset=cont_offset).reshape(n, CONT_DIM),
+              np.frombuffer(raw, np.bool_, count=n, offset=valid_offset))
     return tuple(torch.from_numpy(a) for a in arrays)
 
 
@@ -50,12 +54,12 @@ class RolloutArena:
 
     def append(self,cat,cont,valid):
         n=len(cat)
-        if n<=0 or n%5 or tuple(x.shape for x in (cat,cont,valid))!=((n,12),(n,28),(n,)):
+        if n<=0 or n%5 or tuple(x.shape for x in (cat,cont,valid))!=((n,12),(n,CONT_DIM),(n,)):
             raise ValueError('Invalid five-view rollout observation shape')
         if self.offset+n>self.capacity:
             self.capacity=max(n,self.chunk_tokens);self.offset=0
             self.chunks.append((torch.empty((self.capacity,12),dtype=torch.int16),
-                torch.empty((self.capacity,28),dtype=torch.float32),torch.empty(self.capacity,dtype=torch.bool)))
+                torch.empty((self.capacity,CONT_DIM),dtype=torch.float32),torch.empty(self.capacity,dtype=torch.bool)))
         views=tuple(x[self.offset:self.offset+n] for x in self.chunks[-1])
         for dst,src in zip(views,(cat,cont,valid)):dst.copy_(torch.as_tensor(src))
         self.offset+=n;self.bytes_used+=n*BYTES_PER_TOKEN

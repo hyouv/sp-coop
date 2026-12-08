@@ -7,16 +7,19 @@ import numpy as np
 import torch
 from torch import nn
 
-from .inventory_codec import encode_frame_into
+from .inventory_codec import encode_frame_into, CONT_DIM
 from .inventory_policy import StrongholdPolicyNet, PolicyConfig, inventory_positions
 
 
 def encode_team_into(frame,catalog,cat,cont,valid,prep):
     n=cat.size//(4*12)
-    cat=cat.reshape(4,n,12);cont=cont.reshape(4,n,28);valid=valid.reshape(4,n)
+    cat=cat.reshape(4,n,12);cont=cont.reshape(4,n,CONT_DIM);valid=valid.reshape(4,n)
     seat=int(frame['seat'])
     players={int(p['seat']):p for p in frame['pub']['players']}
     own_by_seat={int(p['seat']):p['own'] for p in frame['team']}
+    detail_by_seat={int(p['seat']):p.get('detail') for p in frame['team']}
+    if detail_by_seat.get(seat) is None and frame.get('detail') is not None:
+        detail_by_seat[seat]=frame['detail']
     meta_by_seat={int(p['seat']):p for p in frame['teamMeta']}
     actor_id=players[seat]['playerId']
     pair=next((p for p in frame['pub'].get('bossPairs') or [] if actor_id in p),[])
@@ -28,7 +31,7 @@ def encode_team_into(frame,catalog,cat,cont,valid,prep):
             coords[mate['playerId']]={int(u['uid']):u for u in mate['units']}
     for rel in range(4):
         s=(seat+rel)%4;p=players[s];own=own_by_seat[s]
-        mock={'phase':frame['phase'],'pub':frame['pub'],'own':own,'detail':None,'cactions':[[0]]}
+        mock={'phase':frame['phase'],'pub':frame['pub'],'own':own,'detail':detail_by_seat.get(s),'cactions':[[0]]}
         encode_frame_into(mock,catalog,cat[rel],cont[rel],valid[rel],prep_steps=prep[s])
         # Token 1 is a dedicated public relationship/status token in the small encoders.
         f=cont[rel,1];f[:]=0
@@ -69,7 +72,7 @@ class SmallTeamEncoder(nn.Module):
         self.vectorized_embeddings=False
         self.slot=nn.Embedding(121,width)
         self.seat=nn.Embedding(4,width)
-        self.cont=nn.Sequential(nn.Linear(28,width),nn.LayerNorm(width),nn.GELU(),nn.Linear(width,width))
+        self.cont=nn.Sequential(nn.Linear(CONT_DIM,width),nn.LayerNorm(width),nn.GELU(),nn.Linear(width,width))
         self.norm=nn.LayerNorm(width)
         layer=nn.TransformerEncoderLayer(width,4,width*4,dropout=0.,activation='gelu',batch_first=True,norm_first=True)
         self.encoder=nn.TransformerEncoder(layer,2,enable_nested_tensor=False)
@@ -90,7 +93,7 @@ class SmallTeamEncoder(nn.Module):
     def forward(self,cat,cont,valid):
         b=cat.shape[0];n=cat.numel()//(b*4*12)
         cat=cat.reshape(b*4,n,12).long()
-        cont=cont.reshape(b*4,n,28).float()
+        cont=cont.reshape(b*4,n,CONT_DIM).float()
         valid=valid.reshape(b*4,n)
         x=self.cont(cont)+inventory_positions(self.slot,n)[None]
         # Equipment slots are isolated; absent equipment must contribute nothing.
@@ -146,7 +149,7 @@ class CoopPolicy(StrongholdPolicyNet):
         cat_ids=cat_ids.long();cont_feats=cont_feats.float()
         h=StrongholdPolicyNet.encode_tokens(self,cat_ids[:,:n],cont_feats[:,:n],valid_mask[:,:n])
         tc=cat_ids[:,n:].reshape(-1,4,n,12)
-        tf=cont_feats[:,n:].reshape(-1,4,n,28)
+        tf=cont_feats[:,n:].reshape(-1,4,n,CONT_DIM)
         tv=valid_mask[:,n:].reshape(-1,4,n)
         team_value=None
         if compute_value:
