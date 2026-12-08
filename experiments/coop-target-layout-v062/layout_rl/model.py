@@ -12,10 +12,9 @@ from stronghold_rl.model import PolicyConfig, amp_autocast
 STASH=144
 DIRS=('RIGHT','UP','LEFT','DOWN')
 
-def can_deploy_at_least(rows,used,need):
-    """Exact bipartite feasibility for deploying at least `need` remaining operators."""
-    if need<=0:return True
-    if need>len(rows):return False
+def max_deployable(rows,used,limit):
+    """Exact maximum bipartite matching size for remaining operators, capped at `limit`."""
+    if limit<=0 or not rows:return 0
     owners={}
     def visit(i,seen):
         for tile,legal in enumerate(rows[i]):
@@ -25,11 +24,16 @@ def can_deploy_at_least(rows,used,need):
         return False
     matched=0
     for i in range(len(rows)):
-        if len(rows)-i+matched<need:return False
         if visit(i,set()):
             matched+=1
-            if matched>=need:return True
-    return matched>=need
+            if matched>=limit:return matched
+    return matched
+
+def can_deploy_at_least(rows,used,need):
+    """Exact bipartite feasibility for deploying at least `need` remaining operators."""
+    if need<=0:return True
+    if need>len(rows):return False
+    return max_deployable(rows,used,need)>=need
 
 def can_match(rows,used):
     """Bipartite assignment feasibility over engine-supplied legal tile masks.
@@ -57,11 +61,14 @@ def choice_mask(row,spec,used,operator_choices):
         min_deploy=max(0,total-max_stash)
         deployed=sum(1 for c in operator_choices if c!=STASH)
         stashed=len(operator_choices)-deployed
+        need_cap=max(0,max_deploy-deployed)
+        cur_cap=max_deployable([spec['operators'][i]['tiles']]+remaining,used,need_cap)
+        target=max(min_deploy-deployed,cur_cap)
         if deployed<max_deploy:
             for tile,legal in enumerate(spec['operators'][i]['tiles']):
-                if legal and tile not in used and can_deploy_at_least(remaining,used|{tile},max(0,min_deploy-(deployed+1))):
+                if legal and tile not in used and can_deploy_at_least(remaining,used|{tile},max(0,target-1)):
                     mask[tile*4:tile*4+4]=True
-        if stashed<max_stash and can_deploy_at_least(remaining,used,max(0,min_deploy-deployed)):
+        if stashed<max_stash and can_deploy_at_least(remaining,used,max(0,target)):
             mask[STASH]=True
         if not mask.any():raise RuntimeError('Engine operator masks have no valid roster/placement assignment')
     else:

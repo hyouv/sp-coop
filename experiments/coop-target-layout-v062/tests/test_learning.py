@@ -118,6 +118,29 @@ class LearningChecks(unittest.TestCase):
         ms_dep=choice_mask({'kind':1,'group':spec['summons'][0]},spec,{0},[0,STASH])
         self.assertTrue(ms_dep[4] and ms_dep[STASH])
 
+    def test_choice_mask_fills_deploy_cap_when_legally_feasible(self):
+        op0={'uid':1,'id':'a','source':12,'tiles':[1,1]+[0]*34}
+        op1={'uid':2,'id':'a','source':48,'tiles':[1,1]+[0]*34}
+        op2={'uid':3,'id':'a','source':49,'tiles':[1,1]+[0]*34}
+        # total=2 <= deployCap=2 and both can deploy: STASH must be disallowed.
+        spec_full={'deployCap':2,'maxStash':10,'operators':[op0,op1],'summons':[]}
+        m0=choice_mask({'kind':0,'op':0},spec_full,set(),[])
+        self.assertTrue(m0[0] and m0[4]);self.assertFalse(m0[STASH])
+        # total=3 > deployCap=2: op0 may stash, but once stashed op1 & op2 must both deploy.
+        spec_over={'deployCap':2,'maxStash':10,'operators':[op0,op1,op2],'summons':[]}
+        m0_over=choice_mask({'kind':0,'op':0},spec_over,set(),[])
+        self.assertTrue(m0_over[0] and m0_over[STASH])
+        m1_after_stash=choice_mask({'kind':0,'op':1},spec_over,set(),[STASH])
+        self.assertTrue(m1_after_stash[0]);self.assertFalse(m1_after_stash[STASH])
+        # Contested tile (only tile 0 legal for both): max feasible is 1 < deployCap=2; graceful fallback without error.
+        c0={'uid':1,'id':'a','source':12,'tiles':[1]+[0]*35}
+        c1={'uid':2,'id':'a','source':48,'tiles':[1]+[0]*35}
+        spec_tight={'deployCap':2,'maxStash':10,'operators':[c0,c1],'summons':[]}
+        mt0=choice_mask({'kind':0,'op':0},spec_tight,set(),[])
+        self.assertTrue(mt0[0] and mt0[STASH])
+        mt1=choice_mask({'kind':0,'op':1},spec_tight,{0},[0])
+        self.assertFalse(mt1[:STASH].any());self.assertTrue(mt1[STASH])
+
     def test_full_update_function_on_disposable_unit_model(self):
         rows,_=self.records();cfg=dict(self.cfg,minibatch=2,epochs=1)
         for i,row in enumerate(rows):row.update(reward=1.5 if i==1 else 0.,discount=1.,done=i==1,round_end=False)
