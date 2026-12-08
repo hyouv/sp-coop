@@ -326,17 +326,13 @@ class StrongholdPolicyNet(nn.Module):
 
         self._scale = 1.0 / math.sqrt(d)
 
-    def encode_tokens(
+    def _embed_own_tokens(
         self,
         cat_ids: torch.Tensor,    # [B, N, NUM_CAT_FIELDS]
         cont_feats: torch.Tensor, # [B, N, CONT_DIM]
-        valid_mask: torch.Tensor, # [B, N] bool
     ) -> torch.Tensor:
-        """Run isolated embeddings + Transformer encoder -> [B, N, d_model]."""
+        """Isolated embeddings + input norm -> [B, N, d_model]."""
         B, N, _ = cat_ids.shape
-        device = cat_ids.device
-        slots = torch.arange(N, device=device).unsqueeze(0).expand(B, N)
-
         seg = self.seg_emb(cat_ids[:, :, CAT_SEG])
         pos = inventory_positions(self.slot_emb, N).unsqueeze(0).expand(B, N, -1)
         ent = self.entity_emb(cat_ids[:, :, CAT_ENTITY])
@@ -349,8 +345,16 @@ class StrongholdPolicyNet(nn.Module):
         direction = self.dir_emb(cat_ids[:, :, CAT_DIR])
         bond_prior = self.bond_prior_proj(self.entity_bond_table[cat_ids[:, :, CAT_ENTITY]])
         cont = self.cont_proj(cont_feats)
+        return self.in_drop(self.in_norm(seg + pos + ent + eq + band + bond + stage + direction + bond_prior + cont))
 
-        x = self.in_drop(self.in_norm(seg + pos + ent + eq + band + bond + stage + direction + bond_prior + cont))
+    def encode_tokens(
+        self,
+        cat_ids: torch.Tensor,    # [B, N, NUM_CAT_FIELDS]
+        cont_feats: torch.Tensor, # [B, N, CONT_DIM]
+        valid_mask: torch.Tensor, # [B, N] bool
+    ) -> torch.Tensor:
+        """Run isolated embeddings + Transformer encoder -> [B, N, d_model]."""
+        x = self._embed_own_tokens(cat_ids, cont_feats)
         h = self.encoder(x, src_key_padding_mask=~valid_mask)
         return self.out_drop(self.out_norm(h))
 

@@ -7,8 +7,9 @@ import numpy as np
 import torch
 from torch import nn
 
-from .inventory_codec import encode_frame_into, CONT_DIM
+from .inventory_codec import encode_frame_into, CONT_DIM, VALUE_CLS_IDX
 from .inventory_policy import StrongholdPolicyNet, PolicyConfig, inventory_positions
+from .distributional import VALUE_BINS, VALUE_MIN, VALUE_MAX, expected_value
 
 
 def encode_team_into(frame,catalog,cat,cont,valid,prep):
@@ -78,6 +79,8 @@ class SmallTeamEncoder(nn.Module):
         self.encoder=nn.TransformerEncoder(layer,2,enable_nested_tensor=False)
         self.queries=nn.Parameter(torch.randn(4,width)*.02)
         self.pool=nn.MultiheadAttention(width,4,batch_first=True)
+        cross_layer=nn.TransformerEncoderLayer(width,4,width*4,dropout=0.,activation='gelu',batch_first=True,norm_first=True)
+        self.cross_seat=nn.TransformerEncoder(cross_layer,2,enable_nested_tensor=False)
 
     @torch.no_grad()
     def seed_from_actor(self,actor):
@@ -112,7 +115,8 @@ class SmallTeamEncoder(nn.Module):
         x=self.encoder(self.norm(x),src_key_padding_mask=~valid)
         q=self.queries.unsqueeze(0).expand(b*4,-1,-1)
         pooled,_=self.pool(q,x,x,key_padding_mask=~valid,need_weights=False)
-        return pooled.reshape(b,16,self.width),x.reshape(b,4,n,self.width)
+        pooled=self.cross_seat(pooled.reshape(b,16,self.width))
+        return pooled,x.reshape(b,4,n,self.width)
 
 
 class CoopPolicy(StrongholdPolicyNet):
@@ -121,17 +125,27 @@ class CoopPolicy(StrongholdPolicyNet):
         self.variant=variant
         self.team_encoder=SmallTeamEncoder(catalog)
         self.team_project=nn.Linear(128,config.d_model)
+        self.team_mid_norm=nn.LayerNorm(config.d_model)
+        self.team_mid_attention=nn.MultiheadAttention(config.d_model,8,batch_first=True)
+        self.team_mid_out=nn.Linear(config.d_model,config.d_model)
+        nn.init.zeros_(self.team_mid_out.weight);nn.init.zeros_(self.team_mid_out.bias)
         self.team_attention=nn.MultiheadAttention(config.d_model,8,batch_first=True)
         self.team_out=nn.Linear(config.d_model,config.d_model)
         nn.init.zeros_(self.team_out.weight);nn.init.zeros_(self.team_out.bias)
         self.team_norm=nn.LayerNorm(config.d_model)
         self.critic_encoder=SmallTeamEncoder(catalog)
-        self.critic_head=nn.Sequential(nn.Flatten(1),nn.Linear(16*128,256),nn.GELU(),nn.Linear(256,1))
+        self.critic_own_proj=nn.Sequential(nn.Linear(config.d_model,256),nn.LayerNorm(256),nn.GELU())
+        self.critic_team_proj=nn.Sequential(nn.Flatten(1),nn.Linear(16*128,256),nn.LayerNorm(256),nn.GELU())
+        self.critic_head=nn.Sequential(nn.Linear(512,256),nn.GELU(),nn.Linear(256,VALUE_BINS))
         nn.init.zeros_(self.critic_head[-1].weight);nn.init.zeros_(self.critic_head[-1].bias)
+        self.register_buffer('value_bins',torch.linspace(VALUE_MIN,VALUE_MAX,VALUE_BINS),persistent=False)
+        self.aux_head=nn.Sequential(nn.Linear(config.d_model,256),nn.GELU(),nn.Linear(256,4))
         visible=torch.zeros(121,dtype=torch.bool)
         visible[:4]=True;visible[5:63]=True;visible[87:]=True
         self.register_buffer('public_token_mask',visible,persistent=False)
         self._team_value=None
+        self._team_value_logits=None
+        self._aux_raw=None
         self._compiled_encoder=None
         self._compile_config=None
 
@@ -147,61 +161,95 @@ class CoopPolicy(StrongholdPolicyNet):
     def _encode_tokens_and_value(self,cat_ids,cont_feats,valid_mask,compute_value=True):
         n=cat_ids.shape[1]//5
         cat_ids=cat_ids.long();cont_feats=cont_feats.float()
-        h=StrongholdPolicyNet.encode_tokens(self,cat_ids[:,:n],cont_feats[:,:n],valid_mask[:,:n])
+        own_cat=cat_ids[:,:n];own_cont=cont_feats[:,:n];own_valid=valid_mask[:,:n]
         tc=cat_ids[:,n:].reshape(-1,4,n,12)
         tf=cont_feats[:,n:].reshape(-1,4,n,CONT_DIM)
         tv=valid_mask[:,n:].reshape(-1,4,n)
+
+        ctx=ctx_valid=None
+        if self.variant=='team':
+            # Actor-only public projection: no private economy, shop offers, rewards,
+            # choices or command counters. Critic branch below is entirely independent.
+            ac=tc.clone();af=tf.clone();av=tv & torch.cat((self.public_token_mask,torch.ones(n-121,dtype=torch.bool,device=tv.device)))
+            ac[:,:,5,:]=0;ac[:,:,5,0]=5;ac[:,:,5,8]=tc[:,:,5,8]
+            af[:,:,5,:]=0
+            af[:,:,2,27]=0  # own cumulative leak statistic is not in public player summaries
+            pooled,units=self.team_encoder(ac,af,av)
+            mate=tf[:,:,1,3]>0.5
+            mate_idx=mate.long().argmax(1)
+            batch=torch.arange(len(tc),device=tc.device)
+            spatial=units[batch,mate_idx,12:48]
+            spatial_valid=av[batch,mate_idx,12:48]&mate.any(1)[:,None]&(tf[batch,mate_idx,1,10]>.5)[:,None]
+            ctx=self.team_project(torch.cat((pooled,spatial),1))
+            ctx_valid=torch.cat((torch.ones((len(tc),16),dtype=torch.bool,device=tc.device),spatial_valid),1)
+
+        x=self._embed_own_tokens(own_cat,own_cont)
+        pad_mask=~own_valid
+        layers=self.encoder.layers
+        mid=len(layers)//2
+        for layer in layers[:mid]:
+            x=layer(x,src_key_padding_mask=pad_mask)
+        if ctx is not None and mid>0:
+            mid_update,_=self.team_mid_attention(self.team_mid_norm(x),ctx,ctx,key_padding_mask=~ctx_valid,need_weights=False)
+            x=x+self.team_mid_out(mid_update)
+        for layer in layers[mid:]:
+            x=layer(x,src_key_padding_mask=pad_mask)
+        h=self.out_drop(self.out_norm(x))
+        if ctx is not None:
+            update,_=self.team_attention(self.team_norm(h),ctx,ctx,key_padding_mask=~ctx_valid,need_weights=False)
+            h=h+self.team_out(update)
+
         team_value=None
+        team_value_logits=None
+        aux_raw=None
         if compute_value:
             cp,_=self.critic_encoder(tc,tf,tv)
-            team_value=self.critic_head(cp).squeeze(-1).float()
-        if self.variant=='own':return h,team_value
-        # Actor-only public projection: no private economy, shop offers, rewards,
-        # choices or command counters. Critic branch above is entirely independent.
-        ac=tc.clone();af=tf.clone();av=tv & torch.cat((self.public_token_mask,torch.ones(n-121,dtype=torch.bool,device=tv.device)))
-        ac[:,:,5,:]=0;ac[:,:,5,0]=5;ac[:,:,5,8]=tc[:,:,5,8]
-        af[:,:,5,:]=0
-        af[:,:,2,27]=0  # own cumulative leak statistic is not in public player summaries
-        pooled,units=self.team_encoder(ac,af,av)
-        mate=tf[:,:,1,3]>0.5
-        mate_idx=mate.long().argmax(1)
-        batch=torch.arange(len(tc),device=tc.device)
-        spatial=units[batch,mate_idx,12:48]
-        spatial_valid=av[batch,mate_idx,12:48]&mate.any(1)[:,None]&(tf[batch,mate_idx,1,10]>.5)[:,None]
-        ctx=self.team_project(torch.cat((pooled,spatial),1))
-        ctx_valid=torch.cat((torch.ones((len(tc),16),dtype=torch.bool,device=tc.device),spatial_valid),1)
-        update,_=self.team_attention(self.team_norm(h),ctx,ctx,key_padding_mask=~ctx_valid,need_weights=False)
-        return h+self.team_out(update),team_value
+            own_v=self.critic_own_proj(h[:,VALUE_CLS_IDX])
+            team_v=self.critic_team_proj(cp)
+            team_value_logits=self.critic_head(torch.cat((own_v,team_v),dim=-1)).float()
+            team_value=expected_value(team_value_logits,self.value_bins)
+            aux_raw=self.aux_head(h[:,VALUE_CLS_IDX]).float()
+        return h,team_value,team_value_logits,aux_raw
 
     def encode_tokens(self,cat_ids,cont_feats,valid_mask,*,compute_value=True):
         if cat_ids.shape[1]%5 or cat_ids.shape[1]<605:raise ValueError('Expected five inventory view blocks')
         n=cat_ids.shape[1]//5
         if self._compiled_encoder is not None and cat_ids.is_cuda and cat_ids.shape[0]>=2:
             if n==121:
-                h,team_value=self._compiled_encoder(cat_ids,cont_feats,valid_mask,compute_value)
+                h,team_value,team_value_logits,aux_raw=self._compiled_encoder(cat_ids,cont_feats,valid_mask,compute_value)
             elif n<=133:
                 pad=133-n;b=cat_ids.shape[0]
                 p_cat=nn.functional.pad(cat_ids.reshape(b,5,n,12),(0,0,0,pad)).reshape(b,5*133,12)
-                p_cont=nn.functional.pad(cont_feats.reshape(b,5,n,28),(0,0,0,pad)).reshape(b,5*133,28)
+                p_cont=nn.functional.pad(cont_feats.reshape(b,5,n,CONT_DIM),(0,0,0,pad)).reshape(b,5*133,CONT_DIM)
                 p_valid=nn.functional.pad(valid_mask.reshape(b,5,n),(0,pad),value=False).reshape(b,5*133)
-                h,team_value=self._compiled_encoder(p_cat,p_cont,p_valid,compute_value)
+                h,team_value,team_value_logits,aux_raw=self._compiled_encoder(p_cat,p_cont,p_valid,compute_value)
                 h=h[:,:n]
             else:
-                h,team_value=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
+                h,team_value,team_value_logits,aux_raw=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
         else:
-            h,team_value=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
+            h,team_value,team_value_logits,aux_raw=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
         self._team_value=team_value
+        self._team_value_logits=team_value_logits
+        self._aux_raw=aux_raw
         return h
 
     def predict_values(self,g_val):
         if self._team_value is None:raise RuntimeError('Critic must be evaluated with current team state')
         return self._team_value
 
+    def predict_value_logits(self):
+        if self._team_value_logits is None:raise RuntimeError('Critic logits require compute_value=True')
+        return self._team_value_logits
+
+    def predict_aux(self):
+        if self._aux_raw is None:raise RuntimeError('Auxiliary predictions require compute_value=True')
+        return self._aux_raw
+
     def configure_trainable(self,stage):
         changed=False
         for name,p in self.named_parameters():
-            critic=name.startswith(('critic_encoder.','critic_head.'))
-            adapter=name.startswith(('team_encoder.','team_project.','team_attention.','team_out.','team_norm.'))
+            critic=name.startswith(('critic_encoder.','critic_own_proj.','critic_team_proj.','critic_head.'))
+            adapter=name.startswith(('team_encoder.','team_project.','team_attention.','team_out.','team_norm.','team_mid_'))
             legacy_value=name.startswith('value_head.')
             want=not legacy_value and (critic or (stage!='critic' and adapter and self.variant=='team') or stage=='full')
             if p.requires_grad!=want:
