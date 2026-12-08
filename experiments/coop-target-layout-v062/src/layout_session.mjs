@@ -67,6 +67,7 @@ export class LayoutSession extends RoomSession {
   reset(...args) {
     this.pending=null;this.layoutFailures=new Map();
     this.layoutStats={attempts:0,complete:0,blocked:0,fallbacks:0,engine_moves:0,empty_ready:0};
+    this._teamDetailCache=[null,null,null,null];this._teamDetailKey=null;
     return super.reset(...args);
   }
   _next(previous=null) {
@@ -96,7 +97,27 @@ export class LayoutSession extends RoomSession {
     frame.pub.players=pub.players;frame.pub.bossPairs=pub.bossPairs;frame.pub.teamLp=pub.teamLp;
     frame.pub.draft=pub.draft?{order:pub.draft.order,turn:pub.draft.turn,picks:pub.draft.picks,skipsLeft:pub.draft.skipsLeft}:null;
     if(pub.sp&&frame.pub.sp)Object.assign(frame.pub.sp,{order:pub.sp.order,turn:pub.sp.turn,picks:pub.sp.picks});
-    frame.team=m.order.map(p=>({seat:p.seat,own:compactOwn(fullOwn(p)),detail:compactTeamDetail(m,p,frame.phase)}));
+    let teamDetails;
+    if(frame.phase==='PREP') {
+      const dkey=`${m.round}:${frame.phase}`;
+      if(this._teamDetailKey!==dkey) {
+        this._teamDetailKey=dkey;
+        this._teamDetailCache=[null,null,null,null];
+      }
+      if(previous&&Number.isInteger(previous.seat)&&previous.seat>=0&&previous.seat<4&&previous.seat!==frame.seat) {
+        this._teamDetailCache[previous.seat]=null;
+      }
+      this._teamDetailCache[frame.seat]=frame.detail||compactTeamDetail(m,m.order[frame.seat],frame.phase);
+      teamDetails=m.order.map(p=>{
+        if(this._teamDetailCache[p.seat]===null)this._teamDetailCache[p.seat]=compactTeamDetail(m,p,frame.phase);
+        return this._teamDetailCache[p.seat];
+      });
+    } else if(frame.phase==='SP_DRAFT') {
+      teamDetails=m.order.map(p=>p.seat===frame.seat?(frame.detail||compactTeamDetail(m,p,frame.phase)):compactTeamDetail(m,p,frame.phase));
+    } else {
+      teamDetails=m.order.map(()=>null);
+    }
+    frame.team=m.order.map((p,i)=>({seat:p.seat,own:compactOwn(fullOwn(p)),detail:teamDetails[i]}));
     frame.teamMeta=m.order.map(p=>({seat:p.seat,ready:!!p.ready,bossMate:m.bossMateView(p)}));
     frame.previous=previous;frame.layout_stats={...this.layoutStats};
     if(this.pending) {
