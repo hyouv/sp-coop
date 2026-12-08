@@ -188,7 +188,8 @@ class AsyncGPUPool(LayoutPool):
         multi_gpu=len(devs)>1
         if not multi_gpu and str(device).startswith('cuda') and self.copy_stream is None:
             self.copy_stream=torch.cuda.Stream(device=device);self.inference_stream=torch.cuda.Stream(device=device)
-        model.eval();queue=deque(cases);inflight=set();ready={};buffers={};samplers={};rounds={};pending=deque();pending_layouts=deque()
+        model.eval();queue=deque(cases);inflight=set();ready={};buffers={};samplers={};rounds={};pending=[];pending_layouts=[]
+        next_dev=0
         results=[];episodes=[];failures=[];active_cases={};replacement_index=0;items=batches=0;gpu_seconds=0.;peak_ready=peak_pending=0
         observation_raw_bytes=observation_stored_bytes=0;arena=RolloutArena()
         start=last_report=last_event=time.monotonic();ready_since=None
@@ -218,33 +219,42 @@ class AsyncGPUPool(LayoutPool):
                 executor=stack.enter_context(ThreadPoolExecutor(max_workers=1,thread_name_prefix='gpu-policy'))
                 layout_executor=stack.enter_context(ThreadPoolExecutor(max_workers=2,thread_name_prefix='cpu-layout'))
             while inflight or ready or pending or pending_layouts:
-                while pending and pending[0][0].done():
-                    item=pending.popleft()
-                    if multi_gpu:
-                        future,batch,dev_idx=item
-                        pending_by_dev[dev_idx].popleft()
+                i_p=0
+                while i_p<len(pending):
+                    if pending[i_p][0].done():
+                        item=pending.pop(i_p)
+                        if multi_gpu:
+                            future,batch,dev_idx=item
+                            pending_by_dev[dev_idx].remove(future)
+                        else:
+                            future,batch=item
+                        res=future.result()
+                        if len(res)==3:predicted,layout_task,seconds=res
+                        else:predicted,seconds=res;layout_task=None
+                        gpu_seconds+=seconds;batches+=1
+                        for i,message_item in predicted.items():
+                            slot=batch['slots'][i];meta,spec,raw=batch['observations'][i]
+                            record_item(slot,meta,raw,*message_item);items+=1
+                        if layout_task is not None:
+                            fut,indices=layout_task
+                            layout_items=[(batch['slots'][i],batch['observations'][i]) for i in indices]
+                            pending_layouts.append((fut,layout_items))
+                        del batch,predicted,layout_task,future
                     else:
-                        future,batch=item
-                    res=future.result()
-                    if len(res)==3:predicted,layout_task,seconds=res
-                    else:predicted,seconds=res;layout_task=None
-                    gpu_seconds+=seconds;batches+=1
-                    for i,message_item in predicted.items():
-                        slot=batch['slots'][i];meta,spec,raw=batch['observations'][i]
-                        record_item(slot,meta,raw,*message_item);items+=1
-                    if layout_task is not None:
-                        fut,indices=layout_task
-                        layout_items=[(batch['slots'][i],batch['observations'][i]) for i in indices]
-                        pending_layouts.append((fut,layout_items))
-                    del batch,predicted,layout_task,future
-                while pending_layouts and pending_layouts[0][0].done():
-                    fut,layout_items=pending_layouts.popleft();out=fut.result();last_event=time.monotonic()
-                    for j,(slot,(meta,spec,raw)) in enumerate(layout_items):
-                        record_item(slot,meta,raw,('layout',version,out['plans'][j]),dict(layout=out['records'][j],a_type=-1),float(out['log_prob'][j]),float(out['value'][j]))
-                        items+=1
-                    del out,layout_items,fut
+                        i_p+=1
+                i_l=0
+                while i_l<len(pending_layouts):
+                    if pending_layouts[i_l][0].done():
+                        fut,layout_items=pending_layouts.pop(i_l);out=fut.result();last_event=time.monotonic()
+                        for j,(slot,(meta,spec,raw)) in enumerate(layout_items):
+                            record_item(slot,meta,raw,('layout',version,out['plans'][j]),dict(layout=out['records'][j],a_type=-1),float(out['log_prob'][j]),float(out['value'][j]))
+                            items+=1
+                        del out,layout_items,fut
+                    else:
+                        i_l+=1
+                has_idle_gpu=any(not q for q in pending_by_dev) if multi_gpu else (not pending)
                 timeout=.002 if (pending or ready or pending_layouts) else .2
-                if ready and not pending and ready_since is not None:
+                if ready and has_idle_gpu and ready_since is not None:
                     timeout=min(timeout,max(0.0,self.batch_ms/1000-(time.monotonic()-ready_since)))
                 if inflight:readable=wait([self.conns[s] for s in inflight],timeout=timeout)
                 else:
@@ -286,16 +296,18 @@ class AsyncGPUPool(LayoutPool):
                 # a second batch so small batches do not fragment GPU throughput or contend
                 # for the main-process GIL. Once idle, flush on batch_ms.
                 timeout_ready=ready_since is not None and (now-ready_since)>=self.batch_ms/1000
+                has_idle_gpu=any(not q for q in pending_by_dev) if multi_gpu else (not pending)
                 max_queued=2*len(devs) if multi_gpu else 2
                 dispatch=ready and len(pending)<max_queued and (
                     len(ready)>=self.min_batch
                     or not inflight
-                    or (not pending and timeout_ready)
+                    or (has_idle_gpu and timeout_ready)
                 )
                 if dispatch:
                     slots=list(ready);observations=[ready.pop(s) for s in slots];ready_since=None
                     if multi_gpu:
-                        dev_idx=min(range(len(devs)),key=lambda g:len(pending_by_dev[g]))
+                        dev_idx=min(range(len(devs)),key=lambda g:(len(pending_by_dev[g]),(g-next_dev)%len(devs)))
+                        next_dev=(dev_idx+1)%len(devs)
                         slot_cfg=gpu_slots[dev_idx]
                         batch=self._prepare_for(slots,observations,samplers,slot_cfg['device'],slot_cfg,slot_cfg['copy_stream'])
                         fut=executors[dev_idx].submit(self._predict_on,slot_cfg['model'],batch,version,temperature,bf16,slot_cfg['device'],slot_cfg['inference_stream'],layout_executor,training)

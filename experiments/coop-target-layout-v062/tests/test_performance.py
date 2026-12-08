@@ -737,6 +737,22 @@ class PerformanceChecks(unittest.TestCase):
         for k,v in f1.state_dict().items():
             torch.testing.assert_close(v.cpu(),slots[1]['model'].state_dict()[k].cpu(),rtol=0,atol=0)
 
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count()>=2,'2 CUDA GPUs required')
+    def test_dual_cuda_ppo_uses_epoch_level_prefetch(self):
+        f,rows,cfg=repository.RepositoryLearningChecks().fixture()
+        cfg=dict(cfg,minibatch=4,microbatch=2,epochs=2,bf16=True,target_kl=100.)
+        f.model.to('cuda:0');reference=deepcopy(f.model).requires_grad_(False)
+        opt,groups=make_optimizer(f.model,cfg);cfg=repo.configure_update(f.model,opt,cfg,6)
+        opens=[];closes=[]
+        class Counted(CudaBatchPrefetch):
+            def __init__(self,*a,**k):super().__init__(*a,**k);opens.append(1)
+            def close(self):super().close();closes.append(1)
+        with patch('layout_rl.bc_batches.CudaBatchPrefetch',Counted):
+            result=repo.update(f.model,opt,groups,[deepcopy(rows) for _ in range(5)],cfg,'cuda:0',reference,devices=['cuda:0','cuda:1'])
+        self.assertEqual(result['optimizer_steps'],6)
+        # 2 devices for reference pass + 2 devices * 2 epochs = 6 total (not per-minibatch!)
+        self.assertEqual(len(opens),6);self.assertEqual(len(closes),6)
+
 if __name__=='__main__':unittest.main()
 
 

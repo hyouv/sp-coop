@@ -139,9 +139,13 @@ def prepared_objective(out,batch,*,value_bins=None,aux_coefficient=0.25):
 
 class CudaBatchPrefetch:
     """Two CPU batches queued ahead, one next batch copied on a CUDA stream."""
-    def __init__(self,rows,order,batch_size=256,device='cuda',copy_stream=None,*,workers=4,prefetch=4):
-        self.rows=rows;self.order=order.tolist();self.batch_size=batch_size;self.device=device
-        self.count=math.ceil(len(order)/batch_size);self.submit_at=0;self.futures=[];self.retained=[]
+    def __init__(self,rows,order,batch_size=256,device='cuda',copy_stream=None,*,workers=4,prefetch=4,chunks=None):
+        self.rows=rows;self.batch_size=batch_size;self.device=device
+        if chunks is not None:
+            self.chunks=chunks;self.order=None;self.count=len(chunks)
+        else:
+            self.chunks=None;self.order=order.tolist();self.count=math.ceil(len(order)/batch_size)
+        self.submit_at=0;self.futures=[];self.retained=[]
         self.prefetch=max(2,int(prefetch))
         from .pinned_staging import PinnedStaging
         self.staging=PinnedStaging()
@@ -154,8 +158,12 @@ class CudaBatchPrefetch:
         return self.staging.pin(prepare_batch([self.rows[i] for i in indices]))
     def _fill(self):
         while len(self.futures)<self.prefetch and self.submit_at<self.count:
-            start=self.submit_at*self.batch_size
-            self.futures.append(self.pool.submit(self._prepare,self.order[start:start+self.batch_size]));self.submit_at+=1
+            if self.chunks is not None:
+                idxs=self.chunks[self.submit_at]
+            else:
+                start=self.submit_at*self.batch_size
+                idxs=self.order[start:start+self.batch_size]
+            self.futures.append(self.pool.submit(self._prepare,idxs));self.submit_at+=1
     def _load(self):
         self.staging.reclaim()
         if not self.futures:self.next_batch=None;return
