@@ -43,13 +43,14 @@ def shared_actor_worker(slot,conn,worker_priority,battle_audit,trace_dir):
 
 class AsyncGPUPool(LayoutPool):
     def __init__(self,*args,**kwargs):
-        self.shared_segments={};self.copy_stream=None;self.inference_stream=None
+        self.shared_segments={};self.copy_stream=None;self.inference_stream=None;self._gpu_slots={}
         super().__init__(*args,**kwargs,worker_target=shared_actor_worker)
 
     def close(self):
         super().close()
         for segment in self.shared_segments.values():segment.close()
         self.shared_segments.clear()
+        if hasattr(self,'_gpu_slots'):self._gpu_slots.clear()
 
     def _read(self,slot,descriptor):
         segment=self.shared_segments.get(slot)
@@ -62,7 +63,45 @@ class AsyncGPUPool(LayoutPool):
             arrays.append(np.ndarray(field['shape'],dtype=field['dtype'],buffer=segment.buf,offset=field['offset']).copy())
         return tuple(arrays)
 
-    def _prepare(self,slots,observations,samplers,device):
+    def _ensure_gpu_slots(self,model,devs):
+        from .model import TargetPolicy
+        if not hasattr(self,'_gpu_slots'):self._gpu_slots={}
+        slots=[]
+        for idx,dev in enumerate(devs):
+            slot=self._gpu_slots.get(dev)
+            if slot is None:
+                is_cuda=str(dev).startswith('cuda')
+                slot=dict(
+                    device=dev,
+                    staging=None,
+                    copy_stream=torch.cuda.Stream(device=dev) if is_cuda else None,
+                    inference_stream=torch.cuda.Stream(device=dev) if is_cuda else None,
+                    model=None,
+                )
+                self._gpu_slots[dev]=slot
+            if idx==0:
+                slot['model']=model
+            else:
+                replica=slot['model']
+                if replica is None or replica.cfg!=model.cfg:
+                    replica=TargetPolicy(model.catalog,model.cfg).to(dev)
+                    slot['model']=replica
+                with torch.no_grad():
+                    for p_dst,p_src in zip(replica.parameters(),model.parameters()):
+                        p_dst.data.copy_(p_src.data,non_blocking=True)
+                    for b_dst,b_src in zip(replica.buffers(),model.buffers()):
+                        b_dst.data.copy_(b_src.data,non_blocking=True)
+                for m_dst,m_src in zip(replica.modules(),model.modules()):
+                    if hasattr(m_src,'vectorized_embeddings'):
+                        m_dst.vectorized_embeddings=m_src.vectorized_embeddings
+                replica.cpu_layout_decode=getattr(model,'cpu_layout_decode',True)
+                replica.eval()
+                if str(dev).startswith('cuda'):
+                    torch.cuda.synchronize(dev)
+            slots.append(slot)
+        return slots
+
+    def _prepare_for(self,slots,observations,samplers,device,staging_holder=None,copy_stream=None):
         from .pinned_staging import PinnedStaging
         packed=pack_observations([o[2] for o in observations]);branches=[]
         for kind in ('economy','layout'):
@@ -73,26 +112,39 @@ class AsyncGPUPool(LayoutPool):
             else:branch['samplers']=[samplers[slots[i]] for i in indices]
             branches.append(branch)
         batch=dict(slots=slots,observations=observations,packed=packed,branches=branches)
-        if device.startswith('cuda'):
-            if not hasattr(self,'staging'):self.staging=PinnedStaging()
-            self.staging.reclaim();host,lease=self.staging.pin(packed)
-            with torch.cuda.stream(self.copy_stream):
+        if str(device).startswith('cuda'):
+            holder=self if staging_holder is None else staging_holder
+            if isinstance(holder,dict):
+                if holder.get('staging') is None:holder['staging']=PinnedStaging()
+                staging=holder['staging']
+            else:
+                if not hasattr(holder,'staging'):holder.staging=PinnedStaging()
+                staging=holder.staging
+            cstream=self.copy_stream if copy_stream is None else copy_stream
+            staging.reclaim();host,lease=staging.pin(packed)
+            with torch.cuda.stream(cstream):
                 batch['device']=tuple(t.to(device,non_blocking=True) for t in host)
-                event=torch.cuda.Event();event.record(self.copy_stream)
-            self.staging.track(event,lease);batch['event']=event
+                event=torch.cuda.Event();event.record(cstream)
+            staging.track(event,lease);batch['event']=event
         else:batch['device']=packed
         return batch
 
-    def _predict(self,model,batch,version,temperature,bf16,device,layout_executor=None,compute_value=True):
+    def _prepare(self,slots,observations,samplers,device):
+        return self._prepare_for(slots,observations,samplers,device)
+
+    def _predict_on(self,model,batch,version,temperature,bf16,device,inference_stream=None,layout_executor=None,compute_value=True):
         from contextlib import nullcontext
         from stronghold_rl.model import amp_autocast
         predicted={};layout_task=None;start=time.perf_counter()
-        context=torch.cuda.stream(self.inference_stream) if device.startswith('cuda') else nullcontext()
-        with context,torch.inference_mode():
+        istream=self.inference_stream if inference_stream is None else inference_stream
+        is_cuda=str(device).startswith('cuda')
+        context=torch.cuda.stream(istream) if is_cuda else nullcontext()
+        dev_ctx=torch.cuda.device(device) if is_cuda else nullcontext()
+        with dev_ctx,context,torch.inference_mode():
             cat,cont,valid=batch['device']
             if 'event' in batch:
-                self.inference_stream.wait_event(batch['event'])
-                for t in batch['device']:t.record_stream(self.inference_stream)
+                istream.wait_event(batch['event'])
+                for t in batch['device']:t.record_stream(istream)
             with amp_autocast(device,bf16):
                 h=model.encode_tokens(cat,cont,valid,compute_value=compute_value)
                 values=model.predict_values(h[:,1]).clone() if compute_value else h.new_zeros(len(h),dtype=torch.float32)
@@ -127,9 +179,14 @@ class AsyncGPUPool(LayoutPool):
         if layout_executor is not None:return predicted,layout_task,elapsed
         return predicted,elapsed
 
-    def collect(self,model,cases,*,version=0,temperature=.7,cap=80,training=False,bf16=False,device='cuda',result_callback=None,progress_callback=None,skip_failed_rooms=False,error_callback=None):
+    def _predict(self,model,batch,version,temperature,bf16,device,layout_executor=None,compute_value=True):
+        return self._predict_on(model,batch,version,temperature,bf16,device,self.inference_stream,layout_executor,compute_value)
+
+    def collect(self,model,cases,*,version=0,temperature=.7,cap=80,training=False,bf16=False,device='cuda',devices=None,result_callback=None,progress_callback=None,skip_failed_rooms=False,error_callback=None):
         if temperature<0 or (training and temperature!=1):raise ValueError('Invalid sampling temperature')
-        if device.startswith('cuda') and self.copy_stream is None:
+        devs=list(devices) if devices else [device]
+        multi_gpu=len(devs)>1
+        if not multi_gpu and str(device).startswith('cuda') and self.copy_stream is None:
             self.copy_stream=torch.cuda.Stream(device=device);self.inference_stream=torch.cuda.Stream(device=device)
         model.eval();queue=deque(cases);inflight=set();ready={};buffers={};samplers={};rounds={};pending=deque();pending_layouts=deque()
         results=[];episodes=[];failures=[];active_cases={};replacement_index=0;items=batches=0;gpu_seconds=0.;peak_ready=peak_pending=0
@@ -150,10 +207,25 @@ class AsyncGPUPool(LayoutPool):
                 buffers[slot].append(dict(meta,raw_observation=raw_observation,
                     old_log_prob=old_lp,value=value,reward=-.0002 if meta['phase']=='PREP' else 0.,done=False,round_end=False,discount=1.,**extra))
         for slot in range(min(self.workers,len(queue))):launch(slot)
-        with ThreadPoolExecutor(max_workers=1,thread_name_prefix='gpu-policy') as executor,ThreadPoolExecutor(max_workers=2,thread_name_prefix='cpu-layout') as layout_executor:
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            if multi_gpu:
+                gpu_slots=self._ensure_gpu_slots(model,devs)
+                executors=[stack.enter_context(ThreadPoolExecutor(max_workers=1,thread_name_prefix=f'gpu-policy-{g}')) for g in range(len(devs))]
+                pending_by_dev=[deque() for _ in devs]
+                layout_executor=stack.enter_context(ThreadPoolExecutor(max_workers=2*len(devs),thread_name_prefix='cpu-layout'))
+            else:
+                executor=stack.enter_context(ThreadPoolExecutor(max_workers=1,thread_name_prefix='gpu-policy'))
+                layout_executor=stack.enter_context(ThreadPoolExecutor(max_workers=2,thread_name_prefix='cpu-layout'))
             while inflight or ready or pending or pending_layouts:
                 while pending and pending[0][0].done():
-                    future,batch=pending.popleft();res=future.result()
+                    item=pending.popleft()
+                    if multi_gpu:
+                        future,batch,dev_idx=item
+                        pending_by_dev[dev_idx].popleft()
+                    else:
+                        future,batch=item
+                    res=future.result()
                     if len(res)==3:predicted,layout_task,seconds=res
                     else:predicted,seconds=res;layout_task=None
                     gpu_seconds+=seconds;batches+=1
@@ -177,7 +249,7 @@ class AsyncGPUPool(LayoutPool):
                 if inflight:readable=wait([self.conns[s] for s in inflight],timeout=timeout)
                 else:
                     readable=[]
-                    if not (ready and len(pending)<2):time.sleep(.001)
+                    if not (ready and len(pending)<(2*len(devs) if multi_gpu else 2)):time.sleep(.001)
                 for conn in readable:
                     msg=conn.recv();kind,slot=msg[:2];last_event=time.monotonic();inflight.discard(slot)
                     if kind=='obs_shared':
@@ -186,7 +258,7 @@ class AsyncGPUPool(LayoutPool):
                     elif kind=='done':
                         result=msg[2]
                         active_cases.pop(slot,None)
-                        result.update(policy_backend='gpu_async',precision='bf16' if bf16 else 'float32')
+                        result.update(policy_backend='gpu_async_multi' if multi_gpu else 'gpu_async',precision='bf16' if bf16 else 'float32')
                         if training:
                             accrue(buffers[slot],min(14,result['rounds_passed']),result['timeouts'],True,result);episodes.append(buffers.pop(slot))
                         else:buffers.pop(slot,None)
@@ -214,26 +286,35 @@ class AsyncGPUPool(LayoutPool):
                 # a second batch so small batches do not fragment GPU throughput or contend
                 # for the main-process GIL. Once idle, flush on batch_ms.
                 timeout_ready=ready_since is not None and (now-ready_since)>=self.batch_ms/1000
-                dispatch=ready and len(pending)<2 and (
+                max_queued=2*len(devs) if multi_gpu else 2
+                dispatch=ready and len(pending)<max_queued and (
                     len(ready)>=self.min_batch
                     or not inflight
                     or (not pending and timeout_ready)
                 )
                 if dispatch:
                     slots=list(ready);observations=[ready.pop(s) for s in slots];ready_since=None
-                    batch=self._prepare(slots,observations,samplers,device)
-                    pending.append((executor.submit(self._predict,model,batch,version,temperature,bf16,device,layout_executor,training),batch));peak_pending=max(peak_pending,len(pending))
+                    if multi_gpu:
+                        dev_idx=min(range(len(devs)),key=lambda g:len(pending_by_dev[g]))
+                        slot_cfg=gpu_slots[dev_idx]
+                        batch=self._prepare_for(slots,observations,samplers,slot_cfg['device'],slot_cfg,slot_cfg['copy_stream'])
+                        fut=executors[dev_idx].submit(self._predict_on,slot_cfg['model'],batch,version,temperature,bf16,slot_cfg['device'],slot_cfg['inference_stream'],layout_executor,training)
+                        pending.append((fut,batch,dev_idx));pending_by_dev[dev_idx].append(fut)
+                    else:
+                        batch=self._prepare(slots,observations,samplers,device)
+                        pending.append((executor.submit(self._predict,model,batch,version,temperature,bf16,device,layout_executor,training),batch))
+                    peak_pending=max(peak_pending,len(pending))
                 if now-last_event>180:raise TimeoutError('No simulation event for 180 seconds')
                 if now-last_report>=20:
                     if progress_callback:progress_callback(dict(event='rollout_progress',finished=len(results),planned=len(cases),actions=items,
                         sim_errors=len(failures),replacement_rooms=replacement_index,seconds=round(now-start,1),actions_per_sec=round(items/(now-start),1),avg_batch=round(items/max(1,batches),2),
-                        rounds=list(rounds.values()),policy_backend='gpu_async',queued_batches=len(pending),ready_observations=len(ready),
+                        rounds=list(rounds.values()),policy_backend='gpu_async_multi' if multi_gpu else 'gpu_async',queued_batches=len(pending),ready_observations=len(ready),
                         observation_raw_gib=observation_raw_bytes/2**30,observation_stored_gib=observation_stored_bytes/2**30))
                     last_report=now
         stats=dict(episodes=len(results),wins=sum(r['victory'] for r in results),win_rate=sum(r['victory'] for r in results)/max(1,len(cases)),
             avg_rounds=sum(r['rounds_passed'] for r in results)/max(1,len(results)),forced=sum(sum(r['forced']) for r in results),rejected=sum(r['rejected'] for r in results),
             actions=items,elapsed_sec=time.monotonic()-start,avg_batch=items/max(1,batches),inference_sec=gpu_seconds,sim_errors=len(failures),requested_episodes=len(cases),replacement_rooms=replacement_index,selection_eligible=not failures,break_cycles=False,temperature=temperature,
-            policy_backend='gpu_async',observation_transport='reusable_shared_memory',peak_pending_batches=peak_pending,peak_ready_observations=peak_ready,
+            policy_backend='gpu_async_multi' if multi_gpu else 'gpu_async',observation_transport='reusable_shared_memory',peak_pending_batches=peak_pending,peak_ready_observations=peak_ready,
             engine_patch_hits=sum(r.get('engine_patch_hits',0) for r in results))
         stats['layout']={k:sum(r.get('layout_stats',{}).get(k,0) for r in results) for k in ('attempts','complete','blocked','fallbacks','engine_moves','empty_ready')}
         stats['actions_per_sec']=items/max(1e-9,stats['elapsed_sec'])

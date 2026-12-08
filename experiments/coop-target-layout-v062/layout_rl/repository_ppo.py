@@ -3,11 +3,15 @@
 Keep the cooperative observation/action space. Logical minibatches, including
 the rare strategic-entropy mean, are independent of microbatch boundaries.
 """
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
+import weakref
 import numpy as np
 import torch
 from torch.nn import functional as F
 from . import runtime
+from .performance import resolve_devices
 from stronghold_rl.rollout import STRATEGIC_ACTION_TYPES as _BASE_STRATEGIC_ACTION_TYPES
 from .inventory_codec import TYPE_LEVEL_UP
 from .distributional import two_hot_loss, auxiliary_loss
@@ -17,6 +21,36 @@ STRATEGIC_ACTION_TYPES = _BASE_STRATEGIC_ACTION_TYPES | frozenset({TYPE_LEVEL_UP
 RECIPE='repository-normal-v1'
 OPENING=(14,16,17)
 _COPY_STREAMS={}
+_DP_REPLICAS=weakref.WeakKeyDictionary()
+
+
+def _get_replica(model,target_device):
+    from .model import TargetPolicy
+    by_dev=_DP_REPLICAS.get(model)
+    if by_dev is None:
+        by_dev={}
+        _DP_REPLICAS[model]=by_dev
+    replica=by_dev.get(target_device)
+    if replica is None or replica.cfg!=model.cfg:
+        replica=TargetPolicy(model.catalog,model.cfg).to(target_device)
+        by_dev[target_device]=replica
+    return replica
+
+
+def _sync_replica(src,dst,*,trainable_only=False):
+    with torch.no_grad():
+        for p_dst,p_src in zip(dst.parameters(),src.parameters()):
+            if not trainable_only or p_src.requires_grad:
+                p_dst.data.copy_(p_src.data,non_blocking=True)
+            p_dst.requires_grad_(p_src.requires_grad)
+        if not trainable_only:
+            for b_dst,b_src in zip(dst.buffers(),src.buffers()):
+                b_dst.data.copy_(b_src.data,non_blocking=True)
+    for m_dst,m_src in zip(dst.modules(),src.modules()):
+        if hasattr(m_src,'vectorized_embeddings'):
+            m_dst.vectorized_embeddings=m_src.vectorized_embeddings
+    dst.cpu_layout_decode=getattr(src,'cpu_layout_decode',True)
+    dst.train(src.training)
 
 
 def schedule(cfg,number):
@@ -220,20 +254,50 @@ def reweight_rooms(episodes,results,cfg):
 
 
 @torch.no_grad()
-def reference_log_probs(reference,flat,cfg,device):
+def reference_log_probs(reference,flat,cfg,device,devices=None):
     from contextlib import nullcontext
-    from .bc_batches import prepare_batch,evaluate_prepared,CudaBatchPrefetch
+    from .bc_batches import prepare_batch,evaluate_prepared,CudaBatchPrefetch,map_tensors
     from stronghold_rl.model import amp_autocast
     if reference is None:raise ValueError('Frozen BC reference is required')
-    reference.eval();values=[]
+    devs=resolve_devices(device,cfg,devices)
+    if len(devs)<=1 or len(flat)<cfg['microbatch']:
+        reference.eval();values=[]
+        prepared=[dict(r,returns=0.) for r in flat]
+        prefetch=CudaBatchPrefetch(prepared,torch.arange(len(flat)),cfg['microbatch'],device) if str(device).startswith('cuda') else None
+        with prefetch if prefetch else nullcontext():
+            for start in range(0,len(flat),cfg['microbatch']):
+                batch=next(prefetch) if prefetch else prepare_batch(prepared[start:start+cfg['microbatch']])
+                with amp_autocast(device,cfg['bf16']):out=evaluate_prepared(reference,batch,compute_value=False)
+                values.append(out['log_prob'].detach().float())
+        values=torch.cat(values).cpu()
+        if not torch.isfinite(values).all():raise FloatingPointError('Nonfinite reference probability')
+        return values
+    reference.eval()
     prepared=[dict(r,returns=0.) for r in flat]
-    prefetch=CudaBatchPrefetch(prepared,torch.arange(len(flat)),cfg['microbatch'],device) if str(device).startswith('cuda') else None
-    with prefetch if prefetch else nullcontext():
-        for start in range(0,len(flat),cfg['microbatch']):
-            batch=next(prefetch) if prefetch else prepare_batch(prepared[start:start+cfg['microbatch']])
-            with amp_autocast(device,cfg['bf16']):out=evaluate_prepared(reference,batch,compute_value=False)
-            values.append(out['log_prob'].detach().float())
-    values=torch.cat(values).cpu()
+    models=[reference]
+    for dev in devs[1:]:
+        rep=_get_replica(reference,dev)
+        _sync_replica(reference,rep,trainable_only=False)
+        rep.requires_grad_(False);rep.eval()
+        if str(dev).startswith('cuda'):torch.cuda.synchronize(dev)
+        models.append(rep)
+    n=len(prepared);chunk=math.ceil(n/len(devs))
+    ranges=[(i*chunk,min(n,(i+1)*chunk)) for i in range(len(devs)) if i*chunk<n]
+    def run_shard(dev_idx,start,end):
+        dev=devs[dev_idx];mod=models[dev_idx];is_cuda=str(dev).startswith('cuda')
+        out_vals=[]
+        ctx=torch.cuda.device(dev) if is_cuda else nullcontext()
+        with ctx:
+            prefetch=CudaBatchPrefetch(prepared,torch.arange(start,end),cfg['microbatch'],dev) if is_cuda else None
+            with prefetch if prefetch else nullcontext():
+                for s in range(start,end,cfg['microbatch']):
+                    batch=next(prefetch) if prefetch else map_tensors(prepare_batch(prepared[s:min(end,s+cfg['microbatch'])]),lambda t:t.to(dev))
+                    with amp_autocast(dev,cfg['bf16']):out=evaluate_prepared(mod,batch,compute_value=False)
+                    out_vals.append(out['log_prob'].detach().float().cpu())
+        return torch.cat(out_vals)
+    with ThreadPoolExecutor(max_workers=len(ranges),thread_name_prefix='ref-dp') as ex:
+        futs=[ex.submit(run_shard,i,s,e) for i,(s,e) in enumerate(ranges)]
+        values=torch.cat([f.result() for f in futs])
     if not torch.isfinite(values).all():raise FloatingPointError('Nonfinite reference probability')
     return values
 
@@ -291,9 +355,10 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
     return loss,dict(policy=policy,value=value,aux_loss=aux_loss,aux_victory_acc=aux_vic_acc,entropy=entropy,strategic_entropy=bonus,reference_penalty=anchor,kl=kl,clip_fraction=clipped)
 
 
-def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
-    from .bc_batches import prepare_batch,evaluate_prepared,CudaBatchPrefetch
+def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,devices=None):
+    from .bc_batches import prepare_batch,evaluate_prepared,CudaBatchPrefetch,map_tensors
     from stronghold_rl.model import amp_autocast
+    from contextlib import nullcontext
     flat,adv,returns=advantages(episodes,cfg)
     # Unbounded inventories must never be truncated to fit the selected batch.
     # Lower only the accumulation chunk when a rollout contains longer views.
@@ -307,84 +372,168 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
         budget=micro*reference_tokens**2
         while micro>1 and micro*longest**2>budget:micro//=2
         cfg=dict(cfg,microbatch=micro)
-    refs=reference_log_probs(reference,flat,cfg,device) if not cfg.get('critic_only') and cfg['reference_coefficient']>0 else None
+    devs=resolve_devices(device,cfg,devices)
+    refs=reference_log_probs(reference,flat,cfg,device,devices=devs) if not cfg.get('critic_only') and cfg['reference_coefficient']>0 else None
     prepared=[dict(r,returns=float(returns[i])) for i,r in enumerate(flat)]
     model.train();metrics=[];epoch_stats=[]
     stream=None
     if str(device).startswith('cuda'):
         if device not in _COPY_STREAMS:_COPY_STREAMS[device]=torch.cuda.Stream(device=device)
         stream=_COPY_STREAMS[device]
-    from contextlib import nullcontext
     metric_keys=('loss','policy','value','aux_loss','aux_victory_acc','entropy','strategic_entropy','reference_penalty','kl','clip_fraction')
     group_names=list(groups)
     adv_device=adv.to(device);returns_device=returns.to(device)
     refs_device=refs.to(device) if refs is not None else None
     value_bins=getattr(model,'value_bins',None)
-    for epoch in range(cfg['epochs']):
-        order=torch.randperm(len(flat));order_device=order.to(device)
-        epoch_metrics=[];branch_sums={};branch_clips={};branch_counts={}
-        # Logical minibatches are divisible by microbatch, so continuous prefetch
-        # preserves their boundaries, including the final short logical batch.
-        prefetch=CudaBatchPrefetch(prepared,order,cfg['microbatch'],device,stream) if stream else None
-        with prefetch if prefetch else nullcontext():
-            for start in range(0,len(flat),cfg['minibatch']):
-                idx=order[start:start+cfg['minibatch']];n=len(idx);rows=[flat[int(i)] for i in idx]
-                nstrat=sum(strategic(r) for r in rows)
-                sums=torch.zeros(len(metric_keys),dtype=torch.float64,device=device)
-                finite=torch.ones((),dtype=torch.bool,device=device)
-                optimizer.zero_grad(set_to_none=True)
-                try:
-                    for offset in range(0,n,cfg['microbatch']):
-                        sub=idx[offset:offset+cfg['microbatch']];subrows=[flat[int(i)] for i in sub]
-                        subdev=order_device[start+offset:start+offset+len(sub)]
-                        batch=next(prefetch) if prefetch else prepare_batch([prepared[int(i)] for i in sub])
-                        with amp_autocast(device,cfg['bf16']):
-                            out=evaluate_prepared(model,batch)
-                            loss,info=objective(out,subrows,adv_device[subdev],returns_device[subdev],cfg,
-                                refs_device[subdev] if refs_device is not None else None,n,nstrat,
-                                value_bins=value_bins,batch=batch,check_finite=False)
-                        old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
-                        finite=finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
-                        if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:
-                            ls=out['layout_steps']
-                            if ls['step_log_probs'].shape[0]>0:
-                                finite=finite & torch.isfinite((ls['step_log_probs'].detach()-ls['old_step_log_probs'].to(device))*ls['active'].to(device)).all()
-                        weight=len(sub)/n;(loss*weight).backward()
-                        for kind in ('economy','layout'):
-                            flags=[r['kind']==kind for r in subrows];count=sum(flags)
-                            if count:
-                                mask=torch.tensor(flags,device=device)
-                                branch_sums[kind]=branch_sums.get(kind,0.)+info['kl'][mask].detach().sum().double()
-                                branch_clips[kind]=branch_clips.get(kind,0.)+info['clip_fraction'][mask].detach().sum().double()
-                                branch_counts[kind]=branch_counts.get(kind,0)+count
-                        items=dict(loss=loss,**info)
-                        sums+=torch.stack([items[k].detach().mean() for k in metric_keys]).double()*weight
-                        del loss,out,info,batch
-                    norms=[]
-                    for name in group_names:
-                        grads=[p.grad.detach().norm() for p in groups[name] if p.grad is not None]
-                        norms.append(torch.linalg.vector_norm(torch.stack(grads)) if grads else sums.new_zeros(()).float())
-                    total=torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],cfg['max_grad_norm'],error_if_nonfinite=False)
-                    # One host synchronization per optimizer step. Validate losses,
-                    # ratios and gradient norms before parameters can be changed.
-                    values=torch.cat((sums,torch.stack([total,*norms]).double(),finite.double()[None])).cpu().tolist()
-                    if values[-1]!=1. or not all(math.isfinite(v) for v in values):
-                        raise FloatingPointError('Nonfinite repository PPO loss, ratio or gradient')
-                    optimizer.step()
-                except BaseException:
-                    optimizer.zero_grad(set_to_none=True);raise
-                record=dict(zip(metric_keys,values[:len(metric_keys)]))
-                record.update(zip(['grad_total']+['grad_'+k for k in group_names],values[len(metric_keys):-1]))
-                metrics.append(record);epoch_metrics.append(record)
-        avg_kl=float(np.mean([x['kl'] for x in epoch_metrics]))
-        exceeded=not cfg.get('critic_only') and avg_kl>cfg['target_kl']
-        kinds=list(branch_counts)
-        branch_values=torch.stack([v for k in kinds for v in (branch_sums[k],branch_clips[k])]).cpu().tolist()
-        epoch_stats.append(dict(epoch=epoch+1,samples=len(flat),minibatches=len(epoch_metrics),kl=avg_kl,
-            branch_kl={k:branch_values[2*i]/branch_counts[k] for i,k in enumerate(kinds)},branch_counts=branch_counts,
-            branch_clip_fraction={k:branch_values[2*i+1]/branch_counts[k] for i,k in enumerate(kinds)},threshold_exceeded=exceeded,
-            stop_before_next_epoch=exceeded and epoch+1<cfg['epochs']))
-        if exceeded:break
+    multi_gpu=len(devs)>1
+    replicas=[];dp_streams=[]
+    if multi_gpu:
+        for dev in devs[1:]:
+            rep=_get_replica(model,dev)
+            _sync_replica(model,rep,trainable_only=False)
+            replicas.append(rep)
+            dp_streams.append(torch.cuda.Stream(device=dev) if str(dev).startswith('cuda') else None)
+    prev_threads=torch.get_num_threads()
+    target_threads=max(prev_threads,min(8,os.cpu_count() or 4))
+    torch.set_num_threads(target_threads)
+    try:
+        with ThreadPoolExecutor(max_workers=len(devs),thread_name_prefix='ppo-dp') if multi_gpu else nullcontext() as dp_pool:
+            for epoch in range(cfg['epochs']):
+                order=torch.randperm(len(flat));order_device=order.to(device)
+                epoch_metrics=[];branch_sums={};branch_clips={};branch_counts={}
+                # Logical minibatches are divisible by microbatch, so continuous prefetch
+                # preserves their boundaries, including the final short logical batch.
+                prefetch=CudaBatchPrefetch(prepared,order,cfg['microbatch'],device,stream) if (stream and not multi_gpu) else None
+                with prefetch if prefetch else nullcontext():
+                    for start in range(0,len(flat),cfg['minibatch']):
+                        idx=order[start:start+cfg['minibatch']];n=len(idx);rows=[flat[int(i)] for i in idx]
+                        nstrat=sum(strategic(r) for r in rows)
+                        sums=torch.zeros(len(metric_keys),dtype=torch.float64,device=device)
+                        finite=torch.ones((),dtype=torch.bool,device=device)
+                        optimizer.zero_grad(set_to_none=True)
+                        try:
+                            offsets=list(range(0,n,cfg['microbatch']))
+                            if not multi_gpu or len(offsets)==1:
+                                for offset in offsets:
+                                    sub=idx[offset:offset+cfg['microbatch']];subrows=[flat[int(i)] for i in sub]
+                                    subdev=order_device[start+offset:start+offset+len(sub)]
+                                    batch=next(prefetch) if prefetch else map_tensors(prepare_batch([prepared[int(i)] for i in sub]),lambda t:t.to(device))
+                                    with amp_autocast(device,cfg['bf16']):
+                                        out=evaluate_prepared(model,batch)
+                                        loss,info=objective(out,subrows,adv_device[subdev],returns_device[subdev],cfg,
+                                            refs_device[subdev] if refs_device is not None else None,n,nstrat,
+                                            value_bins=value_bins,batch=batch,check_finite=False)
+                                    old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
+                                    finite=finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
+                                    if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:
+                                        ls=out['layout_steps']
+                                        if ls['step_log_probs'].shape[0]>0:
+                                            finite=finite & torch.isfinite((ls['step_log_probs'].detach()-ls['old_step_log_probs'].to(device))*ls['active'].to(device)).all()
+                                    weight=len(sub)/n;(loss*weight).backward()
+                                    for kind in ('economy','layout'):
+                                        flags=[r['kind']==kind for r in subrows];count=sum(flags)
+                                        if count:
+                                            mask=torch.tensor(flags,device=device)
+                                            branch_sums[kind]=branch_sums.get(kind,0.)+info['kl'][mask].detach().sum().double()
+                                            branch_clips[kind]=branch_clips.get(kind,0.)+info['clip_fraction'][mask].detach().sum().double()
+                                            branch_counts[kind]=branch_counts.get(kind,0)+count
+                                    items=dict(loss=loss,**info)
+                                    sums+=torch.stack([items[k].detach().mean() for k in metric_keys]).double()*weight
+                                    del loss,out,info,batch
+                            else:
+                                for rep,rep_dev in zip(replicas,devs[1:]):
+                                    _sync_replica(model,rep,trainable_only=True)
+                                    rep.zero_grad(set_to_none=True)
+                                    if str(rep_dev).startswith('cuda'):torch.cuda.synchronize(rep_dev)
+                                def run_dev_chunks(dev_idx,dev_offsets):
+                                    dev=devs[dev_idx]
+                                    mod=model if dev_idx==0 else replicas[dev_idx-1]
+                                    is_cuda=str(dev).startswith('cuda')
+                                    d_ctx=torch.cuda.device(dev) if is_cuda else nullcontext()
+                                    local_sums=torch.zeros(len(metric_keys),dtype=torch.float64,device=dev)
+                                    local_finite=torch.ones((),dtype=torch.bool,device=dev)
+                                    local_bsums={};local_bclips={};local_bcounts={}
+                                    vb=getattr(mod,'value_bins',None)
+                                    with d_ctx:
+                                        sub_order=torch.cat([idx[o:o+cfg['microbatch']] for o in dev_offsets])
+                                        sub_offsets=[0]
+                                        for o in dev_offsets[:-1]:sub_offsets.append(sub_offsets[-1]+len(idx[o:o+cfg['microbatch']]))
+                                        local_prefetch=CudaBatchPrefetch(prepared,sub_order,cfg['microbatch'],dev,_COPY_STREAMS.setdefault(dev,torch.cuda.Stream(device=dev)) if is_cuda else None) if is_cuda else None
+                                        with local_prefetch if local_prefetch else nullcontext():
+                                            for k_idx,offset in enumerate(dev_offsets):
+                                                sub=idx[offset:offset+cfg['microbatch']];subrows=[flat[int(i)] for i in sub]
+                                                batch=next(local_prefetch) if local_prefetch else map_tensors(prepare_batch([prepared[int(i)] for i in sub]),lambda t:t.to(dev))
+                                                adv_s=adv[sub].to(dev,non_blocking=is_cuda)
+                                                ret_s=returns[sub].to(dev,non_blocking=is_cuda)
+                                                ref_s=refs[sub].to(dev,non_blocking=is_cuda) if refs is not None else None
+                                                with amp_autocast(dev,cfg['bf16']):
+                                                    out=evaluate_prepared(mod,batch)
+                                                    loss,info=objective(out,subrows,adv_s,ret_s,cfg,ref_s,n,nstrat,
+                                                        value_bins=vb,batch=batch,check_finite=False)
+                                                old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
+                                                local_finite=local_finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
+                                                if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:
+                                                    ls=out['layout_steps']
+                                                    if ls['step_log_probs'].shape[0]>0:
+                                                        local_finite=local_finite & torch.isfinite((ls['step_log_probs'].detach()-ls['old_step_log_probs'].to(dev))*ls['active'].to(dev)).all()
+                                                weight=len(sub)/n;(loss*weight).backward()
+                                                for kind in ('economy','layout'):
+                                                    flags=[r['kind']==kind for r in subrows];count=sum(flags)
+                                                    if count:
+                                                        mask=torch.tensor(flags,device=dev)
+                                                        local_bsums[kind]=local_bsums.get(kind,0.)+info['kl'][mask].detach().sum().double()
+                                                        local_bclips[kind]=local_bclips.get(kind,0.)+info['clip_fraction'][mask].detach().sum().double()
+                                                        local_bcounts[kind]=local_bcounts.get(kind,0)+count
+                                                items=dict(loss=loss,**info)
+                                                local_sums+=torch.stack([items[k].detach().mean() for k in metric_keys]).double()*weight
+                                                del loss,out,info,batch
+                                    if is_cuda and dev_idx>0:torch.cuda.synchronize(dev)
+                                    return local_sums,local_finite,local_bsums,local_bclips,local_bcounts
+                                active_devs=[(g,offsets[g::len(devs)]) for g in range(len(devs)) if offsets[g::len(devs)]]
+                                futs=[dp_pool.submit(run_dev_chunks,g,dev_offs) for g,dev_offs in active_devs]
+                                shard_res=[f.result() for f in futs]
+                                for rep in replicas:
+                                    for p_src,p_rep in zip(model.parameters(),rep.parameters()):
+                                        if p_rep.grad is None:continue
+                                        g_moved=p_rep.grad.to(device,non_blocking=str(device).startswith('cuda'))
+                                        if p_src.grad is None:p_src.grad=g_moved
+                                        else:p_src.grad.add_(g_moved)
+                                        p_rep.grad=None
+                                for ls,lf,lbs,lbc,lbn in shard_res:
+                                    sums+=ls.to(device);finite=finite & lf.to(device)
+                                    for kind,cnt in lbn.items():
+                                        branch_sums[kind]=branch_sums.get(kind,0.)+lbs[kind].to(device)
+                                        branch_clips[kind]=branch_clips.get(kind,0.)+lbc[kind].to(device)
+                                        branch_counts[kind]=branch_counts.get(kind,0)+cnt
+                            norms=[]
+                            for name in group_names:
+                                grads=[p.grad.detach().norm() for p in groups[name] if p.grad is not None]
+                                norms.append(torch.linalg.vector_norm(torch.stack(grads)) if grads else sums.new_zeros(()).float())
+                            total=torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],cfg['max_grad_norm'],error_if_nonfinite=False)
+                            # One host synchronization per optimizer step. Validate losses,
+                            # ratios and gradient norms before parameters can be changed.
+                            values=torch.cat((sums,torch.stack([total,*norms]).double(),finite.double()[None])).cpu().tolist()
+                            if values[-1]!=1. or not all(math.isfinite(v) for v in values):
+                                raise FloatingPointError('Nonfinite repository PPO loss, ratio or gradient')
+                            optimizer.step()
+                        except BaseException:
+                            optimizer.zero_grad(set_to_none=True)
+                            for rep in replicas:rep.zero_grad(set_to_none=True)
+                            raise
+                        record=dict(zip(metric_keys,values[:len(metric_keys)]))
+                        record.update(zip(['grad_total']+['grad_'+k for k in group_names],values[len(metric_keys):-1]))
+                        metrics.append(record);epoch_metrics.append(record)
+                avg_kl=float(np.mean([x['kl'] for x in epoch_metrics]))
+                exceeded=not cfg.get('critic_only') and avg_kl>cfg['target_kl']
+                kinds=list(branch_counts)
+                branch_values=torch.stack([v for k in kinds for v in (branch_sums[k],branch_clips[k])]).cpu().tolist()
+                epoch_stats.append(dict(epoch=epoch+1,samples=len(flat),minibatches=len(epoch_metrics),kl=avg_kl,
+                    branch_kl={k:branch_values[2*i]/branch_counts[k] for i,k in enumerate(kinds)},branch_counts=branch_counts,
+                    branch_clip_fraction={k:branch_values[2*i+1]/branch_counts[k] for i,k in enumerate(kinds)},threshold_exceeded=exceeded,
+                    stop_before_next_epoch=exceeded and epoch+1<cfg['epochs']))
+                if exceeded:break
+    finally:
+        torch.set_num_threads(prev_threads)
     optimizer.zero_grad(set_to_none=True)
     summary={k:float(np.mean([m[k] for m in metrics])) for k in metrics[0]}
     variance=returns.var(unbiased=False);oldvalues=torch.tensor([float(r['value']) for r in flat])

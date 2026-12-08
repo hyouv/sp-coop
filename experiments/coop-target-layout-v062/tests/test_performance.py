@@ -689,6 +689,54 @@ class PerformanceChecks(unittest.TestCase):
             self.assertAlmostEqual(pred_noval[i][2],pred_val[i][2],places=6)
             self.assertEqual(pred_noval[i][3],0.0)
 
+    def test_data_parallel_ppo_matches_single_device_update(self):
+        f0,rows0,cfg=repository.RepositoryLearningChecks().fixture()
+        cfg=dict(cfg,minibatch=4,microbatch=2,epochs=1,bf16=False,target_kl=100.)
+        f1=deepcopy(f0)
+        ref0=deepcopy(f0.model).requires_grad_(False)
+        ref1=deepcopy(f1.model).requires_grad_(False)
+        opt0,grp0=make_optimizer(f0.model,cfg)
+        opt1,grp1=make_optimizer(f1.model,cfg)
+        c0=repo.configure_update(f0.model,opt0,cfg,6)
+        c1=repo.configure_update(f1.model,opt1,cfg,6)
+        eps0=[deepcopy(rows0) for _ in range(2)]
+        eps1=[deepcopy(rows0) for _ in range(2)]
+        torch.manual_seed(999)
+        s0=repo.update(f0.model,opt0,grp0,eps0,c0,'cpu',ref0,devices=['cpu'])
+        torch.manual_seed(999)
+        s1=repo.update(f1.model,opt1,grp1,eps1,c1,'cpu',ref1,devices=['cpu','cpu'])
+        self.assertAlmostEqual(s0['loss'],s1['loss'],places=6)
+        self.assertAlmostEqual(s0['kl'],s1['kl'],places=6)
+        for k,p0 in f0.model.state_dict().items():
+            torch.testing.assert_close(p0,f1.model.state_dict()[k],rtol=1e-5,atol=1e-5)
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count()>=2,'2 CUDA GPUs required')
+    def test_dual_cuda_ppo_and_async_pool_parity(self):
+        import numpy as np
+        from layout_rl.gpu_pool import AsyncGPUPool
+        from layout_rl.observation import encode_observation
+        f0,rows0,cfg=repository.RepositoryLearningChecks().fixture()
+        cfg=dict(cfg,minibatch=4,microbatch=2,epochs=1,bf16=True,target_kl=100.)
+        f0.model.cuda()
+        f1=deepcopy(f0.model).to('cuda:0')
+        ref=deepcopy(f0.model).to('cuda:0').requires_grad_(False)
+        opt0,grp0=make_optimizer(f0.model,cfg);opt1,grp1=make_optimizer(f1,cfg)
+        c0=repo.configure_update(f0.model,opt0,cfg,6);c1=repo.configure_update(f1,opt1,cfg,6)
+        eps0=[deepcopy(rows0) for _ in range(2)];eps1=[deepcopy(rows0) for _ in range(2)]
+        torch.manual_seed(2026)
+        s0=repo.update(f0.model,opt0,grp0,eps0,c0,'cuda:0',ref,devices=['cuda:0'])
+        torch.manual_seed(2026)
+        s1=repo.update(f1,opt1,grp1,eps1,c1,'cuda:0',ref,devices=['cuda:0','cuda:1'])
+        self.assertLess(abs(s0['loss']-s1['loss']),1e-3)
+        for k,p0 in f0.model.state_dict().items():
+            torch.testing.assert_close(p0.float().cpu(),f1.state_dict()[k].float().cpu(),rtol=2e-3,atol=2e-3)
+        # Verify multi-GPU replica sync in AsyncGPUPool
+        pool=AsyncGPUPool.__new__(AsyncGPUPool);pool._gpu_slots={}
+        slots=pool._ensure_gpu_slots(f1,['cuda:0','cuda:1'])
+        self.assertEqual(len(slots),2)
+        for k,v in f1.state_dict().items():
+            torch.testing.assert_close(v.cpu(),slots[1]['model'].state_dict()[k].cpu(),rtol=0,atol=0)
+
 if __name__=='__main__':unittest.main()
 
 

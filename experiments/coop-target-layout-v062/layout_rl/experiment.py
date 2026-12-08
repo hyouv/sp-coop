@@ -132,7 +132,11 @@ def source_snapshot(output):
         hashes[str(rel)]=digest(dest)
     return hashes
 
-def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=None,warm_restart=False):
+def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=None,warm_restart=False,explicit_devices=None):
+    from .performance import configure_performance,resolve_devices
+    devs=resolve_devices(device,cfg,explicit_devices)
+    if len(devs)>1 and cfg.get('policy_backend')!='gpu_async':raise ValueError('Multi-GPU requires gpu_async policy backend')
+    device=devs[0]
     provenance=source_check();output=Path(output).resolve();checkpoint=Path(checkpoint).resolve()
     if sum(bool(x) for x in (resume,fork,warm_restart))>1:raise ValueError('Resume, fork, and warm-restart are mutually exclusive')
     if warm_restart and cfg.get('critic_initialization')=='zero_output_after_bc':
@@ -159,7 +163,6 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
         origin=payload.get('provenance',{}).get('bc_origin')
         if not origin or origin.get('rooms')!=600 or not origin.get('completed'):raise ValueError('Missing completed 600-room BC provenance')
         provenance['bc_origin']=origin
-    from .performance import configure_performance
     configure_performance(model,cfg)
     first=1 if warm_restart else payload['extra']['update']+1
     best=None if warm_restart else payload['extra']['best_score']
@@ -204,7 +207,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
         provenance=stored['provenance']
     if resume:
         with (output/'config_history.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(json.loads((output/'config.json').read_text(encoding='utf-8')))+'\n')
-    atomic_json(output/'config.json',dict(training=cfg,pid=os.getpid(),host=socket.gethostname(),device=device,
+    atomic_json(output/'config.json',dict(training=cfg,pid=os.getpid(),host=socket.gethostname(),device=device,devices=devs,
         python=os.sys.version,torch=torch.__version__,started_at=time.time(),checkpoint=str(checkpoint),provenance=provenance))
     def progress(data):
         data=dict(data,pid=os.getpid(),time=time.time());atomic_json(output/'status.json',data)
@@ -221,7 +224,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
         cases=[dict(mode=m,seed=cfg['eval_seed']+i,split='validation',update=number)
             for i in range(cfg['eval_episodes_per_mode']) for m in cfg['eval_modes']]
         _,results,stats=pool.collect(model if policy is None else policy,cases,version=number,temperature=cfg['evaluation_temperature'],cap=cfg['prep_cap'],
-            training=False,bf16=cfg.get('evaluation_bf16',False),device=device,result_callback=result,progress_callback=lambda x:progress(dict(x,update=number,phase='validation')),**recovery)
+            training=False,bf16=cfg.get('evaluation_bf16',False),device=device,**(dict(devices=devs) if len(devs)>1 else {}),result_callback=result,progress_callback=lambda x:progress(dict(x,update=number,phase='validation')),**recovery)
         stats.update(requested_by_mode={m:cfg['eval_episodes_per_mode'] for m in cfg['eval_modes']},update=number,precision='bf16' if cfg.get('evaluation_bf16',False) else 'float32',by_mode={m:dict(games=sum(r['mode']==m for r in results),
             wins=sum(r['victory'] for r in results if r['mode']==m),hidden_reached=sum(r['hidden_reached'] for r in results if r['mode']==m),
             hidden_cleared=sum(r['hidden_cleared'] for r in results if r['mode']==m)) for m in cfg['eval_modes']})
@@ -316,11 +319,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 progress(dict(phase='collecting',update=number,stage=update_cfg.get('stage','full'),
                     train_probabilities=update_cfg['train_probabilities'],
                     effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
-                if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats()
+                if device.startswith('cuda'):
+                    for dev in devs:torch.cuda.reset_peak_memory_stats(dev)
                 def collection_progress(x):
                     if cfg.get('credit_assignment'):x=dict(x,**memory_check(cfg))
                     progress(dict(x,update=number,phase='collecting'))
-                episodes,room_results,rollout=pool.collect(model,cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,
+                episodes,room_results,rollout=pool.collect(model,cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,**(dict(devices=devs) if len(devs)>1 else {}),
                     result_callback=result,progress_callback=collection_progress,**recovery)
                 if repository_recipe:reweight_rooms(episodes,room_results,cfg)
                 collection_memory=memory_check(cfg) if cfg.get('credit_assignment') else None
@@ -331,7 +335,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     hidden_cleared=sum(bool(r.get('hidden_cleared')) for r in room_results if r.get('mode')==m))
                     for m in cfg['train_modes']}
                 progress(dict(phase='optimizing',update=number));start=time.perf_counter()
-                metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference)
+                metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference,**(dict(devices=devs) if len(devs)>1 else {}))
                 if monitored:
                     changes=parameter_changes(model,before_parameters)
                     if update_cfg.get('critic_only') and any(changes[k]!=0 for k in ('actor','adapter','layout')):raise RuntimeError('Policy parameters changed during critic-only warmup')
@@ -340,7 +344,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                         collection_memory=collection_memory,after_update_memory=memory_check(cfg))
                 del episodes
                 metrics.update(update=number,optimizer_seconds=time.perf_counter()-start,rollout=rollout,
-                    peak_cuda_gb=torch.cuda.max_memory_allocated()/2**30 if device.startswith('cuda') else 0)
+                    peak_cuda_gb=max(torch.cuda.max_memory_allocated(dev) for dev in devs)/2**30 if device.startswith('cuda') else 0)
                 with (output/'updates.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(metrics)+'\n')
                 from .training_checks import format_update_summary
                 with (output/'summary.log').open('a',encoding='utf-8') as f:f.write(format_update_summary(metrics,room_results)+'\n')
@@ -370,6 +374,7 @@ def main():
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--checkpoint',type=Path,default=ROOT/'initial/random-full-inventory.pt')
     parser.add_argument('--device',default='cuda')
+    parser.add_argument('--devices',default=None)
     parser.add_argument('--resume',action='store_true')
     parser.add_argument('--fork-from-checkpoint',action='store_true')
     parser.add_argument('--warm-restart',action='store_true')
@@ -383,6 +388,6 @@ def main():
     validate_config(cfg);configure(cfg['seed'])
     if args.device.startswith('cuda') and not torch.cuda.is_available():raise RuntimeError('CUDA unavailable')
     if args.command=='prepare':prepare(cfg,args.output,args.device)
-    else:train(cfg,args.output,args.checkpoint,args.device,args.resume,args.fork_from_checkpoint,args.reference_best,warm_restart=args.warm_restart)
+    else:train(cfg,args.output,args.checkpoint,args.device,args.resume,args.fork_from_checkpoint,args.reference_best,warm_restart=args.warm_restart,explicit_devices=args.devices)
 
 if __name__=='__main__':main()
