@@ -14,22 +14,56 @@ from stronghold_rl.model import PolicyConfig, amp_autocast
 STASH=144
 DIRS=('RIGHT','UP','LEFT','DOWN')
 
+def _tiles_to_bitmask(tiles):
+    mask=0
+    for idx,legal in enumerate(tiles):
+        if legal:mask|=1<<idx
+    return mask
+
+def _set_to_bitmask(used):
+    if isinstance(used,int):return used
+    mask=0
+    for tile in used:mask|=1<<tile
+    return mask
+
+def _max_deployable_bits(row_masks,used_mask,limit):
+    """Exact maximum bipartite matching size via integer bitmasks + greedy degree short-circuit."""
+    if limit<=0 or not row_masks:return 0
+    inv_used=~used_mask
+    avail=[m&inv_used for m in row_masks]
+    avail=[m for m in avail if m]
+    n=len(avail)
+    if n==0:return 0
+    cap=min(limit,n)
+    if sum(1 for m in avail if m.bit_count()>=cap)>=cap:return cap
+    if cap==1:return 1
+    avail.sort(key=int.bit_count)
+    owners={}
+    matched=0
+    for i in range(n):
+        seen_mask=0
+        def visit(u):
+            nonlocal seen_mask
+            cur=avail[u]&~seen_mask
+            while cur:
+                lsb=cur&-cur
+                cur^=lsb
+                if seen_mask&lsb:continue
+                seen_mask|=lsb
+                if lsb not in owners or visit(owners[lsb]):
+                    owners[lsb]=u
+                    return True
+            return False
+        if visit(i):
+            matched+=1
+            if matched>=cap:return matched
+    return matched
+
 def max_deployable(rows,used,limit):
     """Exact maximum bipartite matching size for remaining operators, capped at `limit`."""
     if limit<=0 or not rows:return 0
-    owners={}
-    def visit(i,seen):
-        for tile,legal in enumerate(rows[i]):
-            if not legal or tile in used or tile in seen:continue
-            seen.add(tile)
-            if tile not in owners or visit(owners[tile],seen):owners[tile]=i;return True
-        return False
-    matched=0
-    for i in range(len(rows)):
-        if visit(i,set()):
-            matched+=1
-            if matched>=limit:return matched
-    return matched
+    row_masks=[_tiles_to_bitmask(r) for r in rows]
+    return _max_deployable_bits(row_masks,_set_to_bitmask(used),limit)
 
 def can_deploy_at_least(rows,used,need):
     """Exact bipartite feasibility for deploying at least `need` remaining operators."""
@@ -46,6 +80,8 @@ def can_match(rows,used):
 
 def expand_spec(spec,catalog):
     rows=[]
+    if '_op_masks' not in spec:
+        spec['_op_masks']=[_tiles_to_bitmask(o['tiles']) for o in spec['operators']]
     for i,o in enumerate(spec['operators']):
         rows.append(dict(source=o['source'],entity=catalog.entity_idx(o['id']),kind=0,op=i))
     for g in spec['summons']:
@@ -57,20 +93,31 @@ def expand_spec(spec,catalog):
 def choice_mask(row,spec,used,operator_choices):
     mask=np.zeros(145,bool)
     if row['kind']==0:
-        i=row['op'];total=len(spec['operators']);remaining=[o['tiles'] for o in spec['operators'][i+1:]]
+        i=row['op'];total=len(spec['operators'])
+        op_masks=spec.get('_op_masks')
+        if op_masks is None:
+            op_masks=[_tiles_to_bitmask(o['tiles']) for o in spec['operators']]
+            spec['_op_masks']=op_masks
+        used_mask=_set_to_bitmask(used)
+        rem_masks=op_masks[i+1:]
         max_deploy=min(spec.get('deployCap',total),total)
         max_stash=spec.get('maxStash',total)
         min_deploy=max(0,total-max_stash)
         deployed=sum(1 for c in operator_choices if c!=STASH)
         stashed=len(operator_choices)-deployed
         need_cap=max(0,max_deploy-deployed)
-        cur_cap=max_deployable([spec['operators'][i]['tiles']]+remaining,used,need_cap)
+        cur_cap=_max_deployable_bits(op_masks[i:],used_mask,need_cap)
         target=max(min_deploy-deployed,cur_cap)
         if deployed<max_deploy:
-            for tile,legal in enumerate(spec['operators'][i]['tiles']):
-                if legal and tile not in used and can_deploy_at_least(remaining,used|{tile},max(0,target-1)):
+            cur_avail=op_masks[i]&~used_mask
+            need_after=max(0,target-1)
+            while cur_avail:
+                lsb=cur_avail&-cur_avail
+                cur_avail^=lsb
+                tile=lsb.bit_length()-1
+                if _max_deployable_bits(rem_masks,used_mask|lsb,need_after)>=need_after:
                     mask[tile*4:tile*4+4]=True
-        if stashed<max_stash and can_deploy_at_least(remaining,used,max(0,target)):
+        if stashed<max_stash and _max_deployable_bits(rem_masks,used_mask,max(0,target))>=max(0,target):
             mask[STASH]=True
         if not mask.any():raise RuntimeError('Engine operator masks have no valid roster/placement assignment')
     else:
