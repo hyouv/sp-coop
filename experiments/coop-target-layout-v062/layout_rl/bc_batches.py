@@ -104,7 +104,7 @@ def evaluate_prepared(model,batch,*,compute_value=True):
     merged={k:torch.cat([out[k] for out in outputs]).index_select(0,batch['restore']) for k in ('log_prob','entropy','full_entropy','value')}
     if compute_value:
         if hasattr(model,'predict_value_logits'):merged['value_logits']=model.predict_value_logits().clone()
-        if hasattr(model,'predict_aux'):merged['aux_raw']=model.predict_aux().clone()
+        if hasattr(model,'predict_aux'):merged['aux_raw']=model.predict_aux(h_all[:,1])
     if layout_steps is not None:merged['layout_steps']=layout_steps
     return merged
 

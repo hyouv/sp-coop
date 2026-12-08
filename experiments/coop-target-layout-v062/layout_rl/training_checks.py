@@ -81,7 +81,7 @@ def parameter_changes(model,before):
     changes={k:0. for k in ('actor','adapter','critic','layout')}
     for name,p in model.named_parameters():
         if name not in before:continue
-        group='layout' if name.startswith('layout_') else 'critic' if name.startswith(('critic_head.','critic_encoder.')) else 'adapter' if name.startswith('team_') else 'actor'
+        group='layout' if name.startswith('layout_') else 'critic' if name.startswith(('critic_head.','critic_encoder.','critic_own_proj.','critic_team_proj.')) else 'adapter' if name.startswith('team_') else 'actor'
         changes[group]=max(changes[group],float((p.detach().flatten()[:64].float().cpu()-before[name]).abs().max()))
     return changes
 
