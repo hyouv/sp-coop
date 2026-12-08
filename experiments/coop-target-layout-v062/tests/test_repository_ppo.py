@@ -346,6 +346,47 @@ class RepositoryLearningChecks(unittest.TestCase):
         loss_w,info_w=repo.objective(out3,synth,adv,ret,dict(base_cfg,layout_ppo_mode='per_operator',layout_policy_weight=3.0),None,1,0)
         self.assertAlmostEqual(float(info_w['clip_fraction'].item()),float(info_per['clip_fraction'].item()),places=6)
         self.assertAlmostEqual(float(info_w['kl'].item()),float(info_per['kl'].item()),places=6)
+
+    def test_per_mode_advantages_asymmetric_huber_and_opening_entropy(self):
+        # 1. Mode-stratified advantage normalization isolates Hard variance from Normal variance
+        def make_ep(mode,rewards):
+            return [dict(kind='economy',mode=mode,phase='PREP',a_type=0,done=i==len(rewards)-1,
+                value=0.,reward=r,round_end=True) for i,r in enumerate(rewards)]
+        eps=[make_ep('mode_multi_normal',[0.,3.0]),make_ep('mode_multi_normal',[0.,-3.0]),
+             make_ep('mode_multi_hard',[0.,-1.40]),make_ep('mode_multi_hard',[0.,-1.44])]
+        _,adv_global,_=repo.advantages(eps,dict(self.cfg,adv_norm_mode='global'))
+        _,adv_strat,_=repo.advantages(eps,dict(self.cfg,adv_norm_mode='per_mode'))
+        hard_std_global=float(adv_global[4:].std())
+        hard_std_strat=float(adv_strat[4:].std())
+        self.assertLess(hard_std_global,0.1)
+        self.assertAlmostEqual(hard_std_strat,1.0,places=5)
+        # 2. Asymmetric Huber reference anchor bounds gradient & relaxes positive-adv upgrades
+        cfg_h=dict(self.cfg,critic_only=False,reference_coefficient=1.0,reference_anchor_mode='asymmetric_huber',
+            value_coefficient=0.,entropy_coefficient=0.,strategic_entropy_coefficient=0.)
+        rows=[dict(kind='economy',phase='PREP',a_type=0,old_log_prob=0.),
+              dict(kind='economy',phase='PREP',a_type=16,old_log_prob=0.)]
+        lp=torch.tensor([10.0,10.0],requires_grad=True)
+        out=dict(log_prob=lp,value=torch.zeros(2),entropy=torch.zeros(2),full_entropy=torch.tensor([0.5,1.0]))
+        _,info=repo.objective(out,rows,torch.tensor([1.0,-1.0]),torch.zeros(2),cfg_h,torch.zeros(2),2,0,opening_count=1)
+        info['reference_penalty'].backward()
+        self.assertAlmostEqual(float(lp.grad[0]),0.5*0.25,places=5)
+        self.assertAlmostEqual(float(lp.grad[1]),0.5*1.0,places=5)
+        # 3. Proportional layout LR & opening_entropy_coefficient microbatch invariance
+        cfg_lr=dict(self.cfg,learning_rates=dict(actor=2e-5,adapter=2e-5,layout=6e-5,critic=8e-5),
+            opening_entropy_coefficient=0.02,opening_entropy_coefficient_end=0.01)
+        validate_config(cfg_lr)
+        s6=repo.schedule(cfg_lr,6)
+        self.assertAlmostEqual(s6['learning_rates']['layout'],6e-5)
+        self.assertAlmostEqual(s6['opening_entropy_coefficient'],0.02)
+        p=torch.tensor(0.2,requires_grad=True)
+        def mkout(n):return dict(log_prob=p.expand(n),value=p.expand(n),entropy=(p*2).expand(n),full_entropy=(p*3).expand(n))
+        open_rows=[dict(kind='economy',phase='PREP',a_type=16 if i==1 else 0,old_log_prob=0.) for i in range(4)]
+        cfg_oe=dict(cfg_lr,critic_only=False,reference_coefficient=0.,value_coefficient=0.,entropy_coefficient=0.,strategic_entropy_coefficient=0.)
+        whole,_=repo.objective(mkout(4),open_rows,torch.ones(4),torch.zeros(4),cfg_oe,None,4,0,opening_count=1)
+        g_whole=torch.autograd.grad(whole,p)[0]
+        parts=[repo.objective(mkout(2),open_rows[s:s+2],torch.ones(2),torch.zeros(2),cfg_oe,None,4,0,opening_count=1)[0]*0.5 for s in (0,2)]
+        g_micro=torch.autograd.grad(sum(parts),p)[0]
+        torch.testing.assert_close(g_micro,g_whole,rtol=1e-6,atol=1e-7)
         loss_w.backward()
         self.assertAlmostEqual(float(step_lp3.grad[0,0].item()),0.0,places=6)
         self.assertAlmostEqual(float(step_lp3.grad[1,0].item()),3.0*float(step_lp.grad[1,0].item()),places=5)
