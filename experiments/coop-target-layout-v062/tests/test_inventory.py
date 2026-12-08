@@ -89,14 +89,15 @@ class CompactActionsAndTeamReuseChecks(unittest.TestCase):
         tracker=CooperationTracker()
         self.assertEqual(tracker.purchase(f,1),'chess_char_1_19_a')
         self.assertIsNone(tracker.purchase(f,0))
-        # Parity between own_encoded reuse vs full 4-seat _fill_features_numpy path
-        n=121+max(0,len(f['own'].get('temp') or [])-5)
+        # Parity between own_encoded reuse vs full 4-seat _fill_features_numpy path on an unmutated engine frame
+        f_clean=copy.deepcopy(self.frame)
+        views=[f_clean['own']]+[p['own'] for p in f_clean['team']]
+        n=121+max(max(0,len(v.get('temp') or [])-5) for v in views)
         cat0=np.zeros((5*n,12),np.int32);cont0=np.zeros((5*n,36),np.float32);valid0=np.zeros(5*n,bool)
-        encode_frame(f,self.catalog)
         from layout_rl.inventory_codec import encode_frame_into
-        encode_frame_into(f,self.catalog,cat0[:n],cont0[:n],valid0[:n],prep_steps=0)
-        encode_team_into(f,self.catalog,cat0[n:],cont0[n:],valid0[n:],[0]*4,own_encoded=None)
-        (cat1,cont1,valid1),_=encode_observation(f,self.catalog,[0]*4)
+        encode_frame_into(f_clean,self.catalog,cat0[:n],cont0[:n],valid0[:n],prep_steps=0)
+        encode_team_into(f_clean,self.catalog,cat0[n:],cont0[n:],valid0[n:],[0]*4,own_encoded=None)
+        (cat1,cont1,valid1),_=encode_observation(f_clean,self.catalog,[0]*4)
         np.testing.assert_array_equal(cat1,cat0)
         np.testing.assert_array_equal(cont1,cont0)
         np.testing.assert_array_equal(valid1,valid0)
