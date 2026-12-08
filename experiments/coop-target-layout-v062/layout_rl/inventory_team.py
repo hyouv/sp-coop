@@ -102,10 +102,13 @@ class SmallTeamEncoder(nn.Module):
         # Equipment slots are isolated; absent equipment must contribute nothing.
         if self.vectorized_embeddings:
             # Keep separate learned tables and all checkpoint/optimizer keys.
-            y=nn.functional.embedding(cat+self.embedding_offsets,torch.cat([e.weight for e in self.emb]))
-            present=torch.ones_like(cat,dtype=torch.bool)
-            present[:,:,2:8]=cat[:,:,2:8]>0
-            x=x+(y*present.unsqueeze(-1)).sum(dim=-2)
+            pieces=[
+                torch.cat((e.weight.new_zeros((1,self.width)),e.weight[1:]),dim=0) if 2<=i<8 else e.weight
+                for i,e in enumerate(self.emb)
+            ]
+            table=torch.cat(pieces,dim=0)
+            flat_idx=(cat+self.embedding_offsets).reshape(-1,12)
+            x=x+nn.functional.embedding_bag(flat_idx,table,mode='sum').reshape(b*4,n,self.width)
         else:
             for i,emb in enumerate(self.emb):
                 y=emb(cat[:,:,i])

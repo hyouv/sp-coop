@@ -83,7 +83,7 @@ class AsyncGPUPool(LayoutPool):
         else:batch['device']=packed
         return batch
 
-    def _predict(self,model,batch,version,temperature,bf16,device,layout_executor=None):
+    def _predict(self,model,batch,version,temperature,bf16,device,layout_executor=None,compute_value=True):
         from contextlib import nullcontext
         from stronghold_rl.model import amp_autocast
         predicted={};layout_task=None;start=time.perf_counter()
@@ -94,8 +94,8 @@ class AsyncGPUPool(LayoutPool):
                 self.inference_stream.wait_event(batch['event'])
                 for t in batch['device']:t.record_stream(self.inference_stream)
             with amp_autocast(device,bf16):
-                h=model.encode_tokens(cat,cont,valid)
-                values=model.predict_values(h[:,1]).clone()
+                h=model.encode_tokens(cat,cont,valid,compute_value=compute_value)
+                values=model.predict_values(h[:,1]).clone() if compute_value else h.new_zeros(len(h),dtype=torch.float32)
             for branch in batch['branches']:
                 indices=branch['indices'];ix=torch.tensor(indices,device=device)
                 specs=[batch['observations'][i][1] for i in indices]
@@ -150,7 +150,7 @@ class AsyncGPUPool(LayoutPool):
                 buffers[slot].append(dict(meta,raw_observation=raw_observation,
                     old_log_prob=old_lp,value=value,reward=-.0002 if meta['phase']=='PREP' else 0.,done=False,round_end=False,discount=1.,**extra))
         for slot in range(min(self.workers,len(queue))):launch(slot)
-        with ThreadPoolExecutor(max_workers=1,thread_name_prefix='gpu-policy') as executor,ThreadPoolExecutor(max_workers=1,thread_name_prefix='cpu-layout') as layout_executor:
+        with ThreadPoolExecutor(max_workers=1,thread_name_prefix='gpu-policy') as executor,ThreadPoolExecutor(max_workers=2,thread_name_prefix='cpu-layout') as layout_executor:
             while inflight or ready or pending or pending_layouts:
                 while pending and pending[0][0].done():
                     future,batch=pending.popleft();res=future.result()
@@ -222,7 +222,7 @@ class AsyncGPUPool(LayoutPool):
                 if dispatch:
                     slots=list(ready);observations=[ready.pop(s) for s in slots];ready_since=None
                     batch=self._prepare(slots,observations,samplers,device)
-                    pending.append((executor.submit(self._predict,model,batch,version,temperature,bf16,device,layout_executor),batch));peak_pending=max(peak_pending,len(pending))
+                    pending.append((executor.submit(self._predict,model,batch,version,temperature,bf16,device,layout_executor,training),batch));peak_pending=max(peak_pending,len(pending))
                 if now-last_event>180:raise TimeoutError('No simulation event for 180 seconds')
                 if now-last_report>=20:
                     if progress_callback:progress_callback(dict(event='rollout_progress',finished=len(results),planned=len(cases),actions=items,

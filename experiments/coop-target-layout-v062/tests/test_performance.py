@@ -608,6 +608,87 @@ class PerformanceChecks(unittest.TestCase):
             for t in threads:t.join(3);self.assertFalse(t.is_alive())
             for conn in pool.conns:conn.close()
 
+    def test_bitmask_choice_mask_matches_reference_dfs(self):
+        import numpy as np
+        from layout_rl.model import choice_mask,max_deployable,STASH
+        def ref_max(rows,used,limit):
+            if limit<=0 or not rows:return 0
+            owners={}
+            def visit(i,seen):
+                for tile,legal in enumerate(rows[i]):
+                    if not legal or tile in used or tile in seen:continue
+                    seen.add(tile)
+                    if tile not in owners or visit(owners[tile],seen):owners[tile]=i;return True
+                return False
+            matched=0
+            for i in range(len(rows)):
+                if visit(i,set()):
+                    matched+=1
+                    if matched>=limit:return matched
+            return matched
+        def ref_choice(op_i,spec,used,op_choices):
+            mask=np.zeros(145,bool)
+            total=len(spec['operators']);remaining=[o['tiles'] for o in spec['operators'][op_i+1:]]
+            max_deploy=min(spec.get('deployCap',total),total);max_stash=spec.get('maxStash',total)
+            min_deploy=max(0,total-max_stash);deployed=sum(1 for c in op_choices if c!=STASH);stashed=len(op_choices)-deployed
+            cur_cap=ref_max([spec['operators'][op_i]['tiles']]+remaining,used,max(0,max_deploy-deployed))
+            target=max(min_deploy-deployed,cur_cap)
+            if deployed<max_deploy:
+                for tile,legal in enumerate(spec['operators'][op_i]['tiles']):
+                    if legal and tile not in used and ref_max(remaining,used|{tile},max(0,target-1))>=max(0,target-1):
+                        mask[tile*4:tile*4+4]=True
+            if stashed<max_stash and ref_max(remaining,used,max(0,target))>=max(0,target):mask[STASH]=True
+            return mask
+        rng=np.random.default_rng(20261208)
+        for trial in range(100):
+            n_ops=int(rng.integers(1,11))
+            p=float(rng.choice([0.12,0.25,0.5]))
+            ops=[{'uid':k+1,'id':'a','source':12+k,'tiles':(rng.random(36)<p).astype(int).tolist()} for k in range(n_ops)]
+            # Ensure at least one tile per operator in half the trials, tight overlap in others
+            for o in ops:
+                if sum(o['tiles'])==0:o['tiles'][int(rng.integers(0,36))]=1
+            spec={'deployCap':int(rng.integers(1,9)),'maxStash':int(rng.integers(0,11)),'operators':ops,'summons':[]}
+            # Test max_deployable directly
+            used=set(int(x) for x in rng.choice(36,size=int(rng.integers(0,6)),replace=False))
+            rows=[o['tiles'] for o in ops]
+            for lim in (1,3,8):self.assertEqual(max_deployable(rows,used,lim),ref_max(rows,used,lim))
+            # Walk one valid assignment and verify choice_mask at every step
+            used=set();op_choices=[]
+            for op_i in range(n_ops):
+                try:expected=ref_choice(op_i,spec,used,op_choices)
+                except RuntimeError:expected=None
+                if expected is None or not expected.any():break
+                actual=choice_mask({'kind':0,'op':op_i},spec,used,op_choices)
+                np.testing.assert_array_equal(actual,expected)
+                legal=np.flatnonzero(actual);c=int(rng.choice(legal))
+                op_choices.append(c)
+                if c!=STASH:used.add(c//4)
+
+    @unittest.skipUnless(torch.cuda.is_available(),'CUDA required')
+    def test_async_gpu_pool_predict_skips_critic_when_compute_value_false(self):
+        import numpy as np
+        from layout_rl.gpu_pool import AsyncGPUPool
+        from layout_rl.observation import encode_observation
+        f=legacy.LearningChecks();f.setUp();model=f.model.cuda().eval()
+        frame=f.fixture['economy'];raw,dec=encode_observation(frame,f.catalog,[0]*4,False)
+        observations=[({'kind':'economy'},dec.mask_spec,raw)]*2
+        pool=AsyncGPUPool.__new__(AsyncGPUPool);pool.copy_stream=torch.cuda.Stream();pool.inference_stream=torch.cuda.Stream()
+        slots=[0,1]
+        b0=pool._prepare(slots,observations,{i:np.random.default_rng(77+i) for i in slots},'cuda')
+        pred_val,_=pool._predict(model,b0,1,0.0,True,'cuda',None,True)
+        calls=[]
+        handle=model.critic_encoder.register_forward_hook(lambda *a:calls.append(1))
+        try:
+            b1=pool._prepare(slots,observations,{i:np.random.default_rng(77+i) for i in slots},'cuda')
+            pred_noval,_=pool._predict(model,b1,1,0.0,True,'cuda',None,False)
+        finally:
+            handle.remove()
+        self.assertEqual(len(calls),0)
+        for i in slots:
+            self.assertEqual(pred_noval[i][0],pred_val[i][0])
+            self.assertAlmostEqual(pred_noval[i][2],pred_val[i][2],places=6)
+            self.assertEqual(pred_noval[i][3],0.0)
+
 if __name__=='__main__':unittest.main()
 
 
