@@ -64,7 +64,7 @@ def parameter_groups(model,rates):
     groups={name:[] for name in ('actor','adapter','critic','layout')}
     for name,p in model.named_parameters():
         if name.startswith('value_head.'):continue
-        group='layout' if name.startswith('layout_') else 'critic' if name.startswith(('critic_encoder.','critic_head.')) else 'adapter' if name.startswith('team_') else 'actor'
+        group='layout' if name.startswith('layout_') else 'critic' if name.startswith(('critic_encoder.','critic_own_proj.','critic_team_proj.','critic_head.')) else 'adapter' if name.startswith('team_') else 'actor'
         groups[group].append(p)
     return groups,[dict(params=params,lr=rates[name],name=name) for name,params in groups.items()]
 
