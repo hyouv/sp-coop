@@ -129,7 +129,7 @@ def prepared_objective(out,batch,*,value_bins=None,aux_coefficient=0.25):
 
 class CudaBatchPrefetch:
     """Two CPU batches queued ahead, one next batch copied on a CUDA stream."""
-    def __init__(self,rows,order,batch_size=256,device='cuda',copy_stream=None,*,workers=2,prefetch=3):
+    def __init__(self,rows,order,batch_size=256,device='cuda',copy_stream=None,*,workers=4,prefetch=4):
         self.rows=rows;self.order=order.tolist();self.batch_size=batch_size;self.device=device
         self.count=math.ceil(len(order)/batch_size);self.submit_at=0;self.futures=[];self.retained=[]
         self.prefetch=max(2,int(prefetch))
