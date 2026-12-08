@@ -113,8 +113,72 @@ CAT_STAGE = 10
 CAT_DIR = 11
 NUM_CAT_FIELDS = 12
 
-# Per-token continuous features (28 base + 8 board growth/tags & range-coverage geometry)
+# Per-token continuous features (28 base + 8 board growth/tags, range geometry & shared-pool context)
 CONT_DIM = 36
+_SOLO_POOL_COPIES = (12, 12, 14, 18, 16, 8, 5)
+_COOP_POOL_COPIES = (24, 24, 28, 36, 32, 16, 10)
+
+
+def compute_team_pool_context(
+    frame: Mapping[str, Any],
+    catalog: GameCatalog,
+    *,
+    for_seat: int | None = None,
+) -> dict[str, Any] | None:
+    """Summarize teammates' public pool consumption, reserved core bonds, and team layers."""
+    team = frame.get("team")
+    if not team:
+        return None
+    seat = int(frame.get("seat", 0)) if for_seat is None else int(for_seat)
+    chess_meta = catalog.chess_meta
+    bond_to_idx = catalog.bond_to_idx
+    core_mask = catalog.core_bond_mask
+    mate_base_copies: dict[int, int] = {}
+    mate_bond_max_cnt: dict[int, int] = {}
+    mate_core_reserved: set[int] = set()
+    team_total_layers = 0
+
+    for entry in team:
+        s = int(entry.get("seat", -1))
+        own_s = entry.get("own") or {}
+        for b in own_s.get("bonds") or ():
+            bi = bond_to_idx.get(b.get("bondId"))
+            if bi is None:
+                continue
+            layers = int(b.get("layers") or 0)
+            if b.get("active") and layers > 0:
+                team_total_layers += layers
+            if s != seat:
+                cnt = int(b.get("count") or 0)
+                if cnt > mate_bond_max_cnt.get(bi, 0):
+                    mate_bond_max_cnt[bi] = cnt
+                if core_mask[bi] and (b.get("active") or cnt >= 3):
+                    mate_core_reserved.add(bi)
+        if s == seat:
+            continue
+        for area_key in ("board", "hand"):
+            for p in own_s.get(area_key) or ():
+                if not p or p.get("kind") != "chess":
+                    continue
+                cm = chess_meta.get(p.get("id"))
+                if not cm:
+                    continue
+                used = cm.upgrade_num if p.get("golden") else int(p.get("count") or 1)
+                mate_base_copies[cm.base_idx] = mate_base_copies.get(cm.base_idx, 0) + used
+
+    pub = frame.get("pub") or {}
+    team_lp = pub.get("teamLp")
+    if team_lp is None:
+        team_lp = sum(max(0.0, float(p.get("lp") or 0.0)) for p in (pub.get("players") or ()))
+    is_solo = str(pub.get("modeId") or "").startswith("mode_single")
+    return {
+        "mate_base_copies": mate_base_copies,
+        "mate_bond_max_cnt": mate_bond_max_cnt,
+        "mate_core_reserved": mate_core_reserved,
+        "team_total_layers": team_total_layers,
+        "team_lp": float(team_lp),
+        "pool_copies": _SOLO_POOL_COPIES if is_solo else _COOP_POOL_COPIES,
+    }
 
 # ---- Autoregressive action types -------------------------------------------
 ACTION_TYPES: tuple[str, ...] = (
@@ -841,6 +905,7 @@ def _fill_features_numpy(
     cont_np: np.ndarray,
     valid_np: np.ndarray,
     prep_steps: int,
+    team_ctx: Mapping[str, Any] | None = None,
 ) -> tuple[dict[int, int], dict[int, list[int]]]:
     """Populate `(cat_np [114,8] int32, cont_np [114,28] float32, valid_np [114] bool)` in place."""
     pub = frame["pub"]
@@ -891,7 +956,11 @@ def _fill_features_numpy(
                 if uid is not None:
                     stats_by_uid[int(uid)] = u
 
+    if team_ctx is None and "team" in frame:
+        team_ctx = compute_team_pool_context(frame, cat)
+
     owned_base_counts: dict[int, int] = {}
+    own_pool_counts: dict[int, int] = {}
     owned_item_counts: dict[int, int] = {}
     board_base_indices: set[int] = set()
     board_uids: set[int] = set()
@@ -910,8 +979,9 @@ def _fill_features_numpy(
                 cm = chess_meta.get(p.get("id"))
                 if cm:
                     board_base_indices.add(cm.base_idx)
+                    bi = cm.base_idx
+                    own_pool_counts[bi] = own_pool_counts.get(bi, 0) + (cm.upgrade_num if p.get("golden") else int(p.get("count") or 1))
                     if not p.get("golden"):
-                        bi = cm.base_idx
                         owned_base_counts[bi] = owned_base_counts.get(bi, 0) + 1
                 for eq_it in p.get("items") or ():
                     im = item_meta.get(eq_it.get("id"))
@@ -938,10 +1008,11 @@ def _fill_features_numpy(
                         ei = im.entity_idx
                         owned_item_counts[ei] = owned_item_counts.get(ei, 0) + 1
             elif kind == "chess":
-                if not p.get("golden"):
-                    cm = chess_meta.get(p.get("id"))
-                    if cm:
-                        bi = cm.base_idx
+                cm = chess_meta.get(p.get("id"))
+                if cm:
+                    bi = cm.base_idx
+                    own_pool_counts[bi] = own_pool_counts.get(bi, 0) + (cm.upgrade_num if p.get("golden") else int(p.get("count") or 1))
+                    if not p.get("golden"):
                         owned_base_counts[bi] = owned_base_counts.get(bi, 0) + 1
                 for eq_it in p.get("items") or ():
                     im = item_meta.get(eq_it.get("id"))
@@ -962,10 +1033,11 @@ def _fill_features_numpy(
                         ei = im.entity_idx
                         owned_item_counts[ei] = owned_item_counts.get(ei, 0) + 1
             elif kind == "chess":
-                if not p.get("golden"):
-                    cm = chess_meta.get(p.get("id"))
-                    if cm:
-                        bi = cm.base_idx
+                cm = chess_meta.get(p.get("id"))
+                if cm:
+                    bi = cm.base_idx
+                    own_pool_counts[bi] = own_pool_counts.get(bi, 0) + (cm.upgrade_num if p.get("golden") else int(p.get("count") or 1))
+                    if not p.get("golden"):
                         owned_base_counts[bi] = owned_base_counts.get(bi, 0) + 1
                 for eq_it in p.get("items") or ():
                     im = item_meta.get(eq_it.get("id"))
@@ -1027,6 +1099,14 @@ def _fill_features_numpy(
             elif is_act and next_delta == 0 and cnt >= ths[-1]:
                 f[11] = 1.0
         bond_next_delta[bi] = next_delta
+    if team_ctx is not None:
+        mate_bond_max = team_ctx["mate_bond_max_cnt"]
+        mate_reserved = team_ctx["mate_core_reserved"]
+        for bi, mcnt in mate_bond_max.items():
+            if mcnt > 0:
+                cont_np[BOND_OFFSET + bi, 12] = min(8.0, float(mcnt)) / 8.0
+        for bi in mate_reserved:
+            cont_np[BOND_OFFSET + bi, 13] = 1.0
 
     # ---- [2] MATCH_STAGE token ---------------------------------------------
     phase_idx = PHASE_TO_IDX.get(phase, 0)
@@ -1065,6 +1145,12 @@ def _fill_features_numpy(
     ms[26] = hp_scale / 4.0
     if leaks_val > 0:
         ms[27] = log1p(leaks_val) / 4.0
+    if team_ctx is not None:
+        tl = float(team_ctx["team_total_layers"])
+        if tl > 0.0:
+            ms[28] = (2400.0 if tl > 2400.0 else tl) / 1200.0
+        if has_hidden_round and tl >= 1200.0 and team_ctx["team_lp"] > 1.0:
+            ms[29] = 1.0
 
     # ---- [3] BOSS token ----------------------------------------------------
     hidden_boss_id = pub.get("hiddenBossId")
@@ -1381,6 +1467,14 @@ def _fill_features_numpy(
                     if bond_next_delta.get(bi, 0) == 1:
                         f[23] = 1.0
                         break
+            if cm is not None and team_ctx is not None:
+                pool_copies = team_ctx["pool_copies"]
+                tier_idx = max(1, min(len(pool_copies) - 1, cm.tier))
+                pool_total = pool_copies[tier_idx]
+                mate_cnt = team_ctx["mate_base_copies"].get(cm.base_idx, 0)
+                own_used = own_pool_counts.get(cm.base_idx, 0)
+                f[24] = (12.0 if mate_cnt > 12 else float(mate_cnt)) / 9.0
+                f[25] = max(0.0, float(pool_total - own_used - mate_cnt)) / float(pool_total)
 
     # ---- [12..47] BOARD pieces (terrain already copied from stage template) -
     board_melee = 0
@@ -1474,6 +1568,16 @@ def _fill_features_numpy(
                     f[15] = float(cm.block_cnt) / 4.0
                 if cm.is_arts:
                     f[16] = 1.0
+                if team_ctx is not None:
+                    pool_copies = team_ctx["pool_copies"]
+                    tier_idx = max(1, min(len(pool_copies) - 1, cm.tier))
+                    pool_total = pool_copies[tier_idx]
+                    mate_cnt = team_ctx["mate_base_copies"].get(cm.base_idx, 0)
+                    own_used = own_pool_counts.get(cm.base_idx, 0)
+                    f[20] = (12.0 if mate_cnt > 12 else float(mate_cnt)) / 9.0
+                    f[21] = max(0.0, float(pool_total - own_used - mate_cnt)) / float(pool_total)
+                    if any(bi in team_ctx["mate_core_reserved"] for bi in cm.bond_indices):
+                        f[22] = 1.0
         elif kind == "item":
             f[2] = 1.0
             im = item_meta.get(sid)
@@ -1733,9 +1837,10 @@ def encode_frame_into(
     valid_out: np.ndarray,
     *,
     prep_steps: int = 0,
+    team_ctx: Mapping[str, Any] | None = None,
 ) -> FastActionDecoder:
     """Zero-tensor hot path for multiprocess actor workers: fills SharedMemory NumPy buffers directly."""
-    uid_to_token, uid_to_items = _fill_features_numpy(frame, catalog, cat_out, cont_out, valid_out, prep_steps)
+    uid_to_token, uid_to_items = _fill_features_numpy(frame, catalog, cat_out, cont_out, valid_out, prep_steps, team_ctx=team_ctx)
     cactions = frame.get("cactions")
     if cactions is not None:
         tm_bytes, type_to_key, src_keys, src_to_key, tgt_keys, tgt_to_key, opt_bits, opt_to_key, _ = (

@@ -62,7 +62,7 @@ function prepareRound(match, seats, turnOrder) {
   }
 }
 
-export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrder = 'serial') {
+export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrder = 'serial', botRehearsal = 0) {
   if (!['serial', 'interleaved'].includes(turnOrder)) throw Error('Unknown teacher turn order');
   if (!ALL_MODES.includes(modeId) || !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) {
     throw Error('Invalid demonstration request');
@@ -122,7 +122,7 @@ export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrde
     scheduler: schedule,
     battleContent: 'full',
     clientCombat: false,
-    botRehearsal: 0,
+    botRehearsal,
     botRehearsalDelegate: false,
     send: (_id, msg) => {
       if (msg.t === 'm.unitStats') detail = msg;
@@ -350,5 +350,5 @@ export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrde
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  console.log(JSON.stringify(writeExamples(process.argv[2], process.argv[3], Number(process.argv[4]))));
+  console.log(JSON.stringify(writeExamples(process.argv[2], process.argv[3], Number(process.argv[4]), 0, 'serial', Number(process.argv[5] || 0))));
 }

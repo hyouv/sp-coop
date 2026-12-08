@@ -57,7 +57,9 @@ def prepare_batch(rows):
             if live:reductions[kind]=dict(indices=torch.tensor(live),scale=torch.tensor([len(rows[i]['layout']['choices']) for i in live]))
         branches.append(dict(kind=kind,tensors=tensors,indices=torch.tensor(indices)));order.extend(indices)
     batch=dict(observations=common,branches=branches,restore=torch.argsort(torch.tensor(order)),reductions=reductions,
-                returns=torch.tensor([r['returns'] for r in rows],dtype=torch.float32),size=len(rows))
+                returns=torch.tensor([r['returns'] for r in rows],dtype=torch.float32),
+                bc_weight=torch.tensor([float(r.get('bc_weight',1.0)) for r in rows],dtype=torch.float32),
+                size=len(rows))
     has_aux=bool(rows) and all(k in r for r in rows for k in AUX_KEYS)
     batch['has_aux']=has_aux
     if has_aux:
@@ -111,7 +113,12 @@ def evaluate_prepared(model,batch,*,compute_value=True):
 def prepared_objective(out,batch,*,value_bins=None,aux_coefficient=0.25):
     parts={};terms=[]
     for kind,group in batch['reductions'].items():
-        nll=(-out['log_prob'][group['indices']]/group['scale']).mean()
+        per_item=-out['log_prob'][group['indices']]/group['scale']
+        if 'bc_weight' in batch:
+            w=batch['bc_weight'][group['indices']].to(per_item.dtype)
+            nll=(per_item*w).sum()/w.sum().clamp_min(1e-6)
+        else:
+            nll=per_item.mean()
         parts[kind+'_nll']=nll;terms.append(nll)
     if not terms:raise ValueError('BC minibatch has no teacher action')
     value_mse=F.mse_loss(out['value'],batch['returns']);parts['value_mse']=value_mse
