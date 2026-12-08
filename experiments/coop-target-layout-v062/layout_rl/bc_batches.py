@@ -11,6 +11,9 @@ from .observation import pack_observations,pad_pointer_mask
 from .ppo import MASK_KEYS,ACTION_KEYS
 from .model import STASH
 from .rollout_storage import row_observation
+from .distributional import two_hot_loss, auxiliary_loss
+
+AUX_KEYS=('aux_victory','aux_rounds','aux_boss_dmg','aux_next_lp_loss')
 
 def map_tensors(obj,fn):
     if isinstance(obj,torch.Tensor):return fn(obj)
@@ -53,8 +56,13 @@ def prepare_batch(rows):
             live=[i for i in indices if len(rows[i]['layout']['choices'])]
             if live:reductions[kind]=dict(indices=torch.tensor(live),scale=torch.tensor([len(rows[i]['layout']['choices']) for i in live]))
         branches.append(dict(kind=kind,tensors=tensors,indices=torch.tensor(indices)));order.extend(indices)
-    return dict(observations=common,branches=branches,restore=torch.argsort(torch.tensor(order)),reductions=reductions,
+    batch=dict(observations=common,branches=branches,restore=torch.argsort(torch.tensor(order)),reductions=reductions,
                 returns=torch.tensor([r['returns'] for r in rows],dtype=torch.float32),size=len(rows))
+    has_aux=bool(rows) and all(k in r for r in rows for k in AUX_KEYS)
+    batch['has_aux']=has_aux
+    if has_aux:
+        for k in AUX_KEYS:batch[k]=torch.tensor([float(r[k]) for r in rows],dtype=torch.float32)
+    return batch
 
 def evaluate_prepared(model,batch,*,compute_value=True):
     outputs=[];layout_steps=None
@@ -94,17 +102,30 @@ def evaluate_prepared(model,batch,*,compute_value=True):
                 has_old=record['has_old_step_log_probs'])
         outputs.append(out)
     merged={k:torch.cat([out[k] for out in outputs]).index_select(0,batch['restore']) for k in ('log_prob','entropy','full_entropy','value')}
+    if compute_value:
+        if hasattr(model,'predict_value_logits'):merged['value_logits']=model.predict_value_logits().clone()
+        if hasattr(model,'predict_aux'):merged['aux_raw']=model.predict_aux().clone()
     if layout_steps is not None:merged['layout_steps']=layout_steps
     return merged
 
-def prepared_objective(out,batch):
+def prepared_objective(out,batch,*,value_bins=None,aux_coefficient=0.25):
     parts={};terms=[]
     for kind,group in batch['reductions'].items():
         nll=(-out['log_prob'][group['indices']]/group['scale']).mean()
         parts[kind+'_nll']=nll;terms.append(nll)
     if not terms:raise ValueError('BC minibatch has no teacher action')
-    value=F.mse_loss(out['value'],batch['returns']);parts['value_mse']=value
-    return sum(terms)+.25*value,parts
+    value_mse=F.mse_loss(out['value'],batch['returns']);parts['value_mse']=value_mse
+    if value_bins is not None and 'value_logits' in out:
+        value_loss=two_hot_loss(out['value_logits'],batch['returns'],value_bins)
+        parts['value_ce']=value_loss
+    else:
+        value_loss=value_mse
+    total=sum(terms)+.25*value_loss
+    if aux_coefficient>0 and batch.get('has_aux') and 'aux_raw' in out:
+        aux_loss,aux_parts=auxiliary_loss(out['aux_raw'],batch)
+        parts.update(aux_parts)
+        total=total+aux_coefficient*aux_loss
+    return total,parts
 
 class CudaBatchPrefetch:
     """Two CPU batches queued ahead, one next batch copied on a CUDA stream."""

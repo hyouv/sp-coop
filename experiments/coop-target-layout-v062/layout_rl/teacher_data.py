@@ -49,6 +49,7 @@ def target_record(spec,target,catalog):
 
 def convert(path):
     catalog=get_catalog(DATA);records=[];prep=[0]*4;last_round=-1;summary=None;header=None
+    initial_lp={};round_lp={}
     with gzip.open(path,'rt',encoding='utf-8') as f:
         for line in f:
             raw=json.loads(line)
@@ -58,6 +59,10 @@ def convert(path):
                 continue
             if raw.get('terminal'):summary=raw;continue
             frame=raw['frame'];seat=frame['seat'];rnd=int(frame['pub'].get('round') or 0)
+            for p in frame['pub'].get('players') or ():
+                ps=int(p['seat']);lp=max(0.,float(p.get('lp') or 0.))
+                if lp>0 and ps not in initial_lp:initial_lp[ps]=lp
+                if (ps,rnd) not in round_lp:round_lp[(ps,rnd)]=lp
             if rnd!=last_round:prep=[0]*4;last_round=rnd
             enc=encode_frame(frame,catalog,prep_steps=prep[seat])
             (cat,cont,valid),_=encode_observation(frame,catalog,prep,raw['kind']=='layout')
@@ -76,6 +81,22 @@ def convert(path):
     if summary['examples']['unsupported']:raise ValueError(f"Unsupported teacher actions: {summary['examples']['unsupported']}")
     if len(records)!=summary['examples']['economy']+summary['examples']['layout']:raise ValueError('Teacher record count mismatch')
     # Same complete-room rewards and round discount as PPO; no bootstrapped values.
+    aux_victory=1.0 if summary['victory'] else 0.0
+    aux_rounds=min(14.0,float(summary['roundsPassed']))/14.0
+    raw_boss=summary.get('bossDmgRatio')
+    aux_boss_dmg=max(0.0,min(1.0,float(raw_boss))) if raw_boss is not None else (1.0 if summary['victory'] else 0.0)
+    seat_rounds={s:sorted(r for (ps,r) in round_lp if ps==s) for s in range(4)}
+    next_lp_loss={}
+    for s,rnds in seat_rounds.items():
+        init=max(1.0,float(initial_lp.get(s,30.0)))
+        for idx_r,r in enumerate(rnds):
+            cur=round_lp[(s,r)]
+            if idx_r+1<len(rnds):
+                nxt=round_lp[(s,rnds[idx_r+1])]
+                loss=max(0.0,cur-nxt)/init
+            else:
+                loss=0.0 if summary['victory'] else min(1.0,cur/init)
+            next_lp_loss[(s,r)]=max(0.0,min(1.0,loss))
     ret=0.
     for i in range(len(records)-1,-1,-1):
         row=records[i];progress=max(0,min(14,row['round']-1))
@@ -85,6 +106,8 @@ def convert(path):
         reward=(-.0002 if row['phase']=='PREP' else 0.)+.03*delta
         if end:reward+=(1.5 if summary['victory'] else -1.5)+.25*summary['hidden_cleared']
         ret=reward+.97**delta*ret;row['returns']=ret
+        row['aux_victory']=aux_victory;row['aux_rounds']=aux_rounds
+        row['aux_boss_dmg']=aux_boss_dmg;row['aux_next_lp_loss']=next_lp_loss.get((row['seat'],row['round']),0.0)
     return records,summary
 
 def write_shard(source,dest):

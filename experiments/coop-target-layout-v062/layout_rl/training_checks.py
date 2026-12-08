@@ -112,7 +112,8 @@ def evaluation_signature(cfg,checkpoint):
     digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
     # Include all inference/encoding/rule wrapper code; exclude optimizer and monitoring-only changes.
     files=['source-lock.json','layout_rl/model.py','layout_rl/inventory_policy.py','layout_rl/inventory_team.py',
-        'layout_rl/inventory_codec.py','layout_rl/observation.py','layout_rl/pool.py','layout_rl/gpu_pool.py','layout_rl/reward_tracking.py']
+        'layout_rl/inventory_codec.py','layout_rl/geometry.py','layout_rl/distributional.py','layout_rl/observation.py',
+        'layout_rl/pool.py','layout_rl/gpu_pool.py','layout_rl/reward_tracking.py']
     files.extend(str(p.relative_to(ROOT)).replace('\\','/') for p in (ROOT/'src').glob('*.mjs'))
     keys=('workers','min_batch','batch_ms','eval_modes','eval_episodes_per_mode','eval_seed','evaluation_temperature','evaluation_bf16','prep_cap','engine_patch','policy_backend')
     return dict(checkpoint_sha256=digest(checkpoint),settings={k:cfg.get(k) for k in keys},sources={f:digest(ROOT/f) for f in files},
@@ -159,10 +160,11 @@ def format_update_summary(metrics,room_results=None):
     lay=ro.get('layout') or {}
     ro_s=float(ro.get('elapsed_sec',0.))
     opt_s=float(metrics.get('optimizer_seconds',0.))
+    aux_s=f" aux={float(metrics['aux_loss']):.3f}(v:{float(metrics.get('aux_victory_acc',0.)):.2f})" if 'aux_loss' in metrics else ''
     return (f"[{ts}] u{u:03d} ({stage}) | {modes} rnd={float(ro.get('avg_rounds',0.)):.2f} | "
         f"L5={l5*100:.1f}% L6={l6*100:.1f}% | "
         f"kl={float(metrics.get('kl',0.)):.4f}(e:{float(bkl.get('economy',0.)):.4f},l:{float(bkl.get('layout',0.)):.4f}) "
-        f"cf={float(metrics.get('clip_fraction',0.)):.3f} ev={ev_s} | "
+        f"cf={float(metrics.get('clip_fraction',0.)):.3f} ev={ev_s}{aux_s} | "
         f"ent={float(metrics.get('entropy',0.)):.3f} sent={float(metrics.get('strategic_entropy',0.)):.3f} | "
         f"lr={lr:.1e} | lay_blk={int(lay.get('blocked',0))} err={int(ro.get('sim_errors',0))} | {ro_s:.0f}s+{opt_s:.0f}s")
 
