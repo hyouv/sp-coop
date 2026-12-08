@@ -6,7 +6,44 @@ import { executeLayout, currentTargets, stateFingerprint } from './executor.mjs'
 const {compactOwn}=await import(pathToFileURL(path.join(SOURCE,'coop_local/adapter/session.mjs')).href);
 const {attachBattleAudit}=await import(pathToFileURL(path.join(SOURCE,'coop_local/battle_audit.mjs')).href);
 const DIRS=['RIGHT','UP','LEFT','DOWN'];
+const DIR_TO_IDX={RIGHT:0,UP:1,LEFT:2,DOWN:3};
+const LOCAL_PREP_ACTIONS=new Set(['g.buy','g.sell','g.refresh','g.freeze','g.levelUp','g.equip','g.destroy','g.move']);
 const cells=Array.from({length:36},(_,i)=>[9+Math.floor(i/9),2+i%9]);
+
+function compactActions(actions) {
+  const n=actions.length,out=new Array(n);
+  for(let i=0;i<n;i++) {
+    const a=actions[i],t=a.t;
+    if(t==='g.move') {
+      const to=a.to;
+      out[i]=to.area==='board'?[6,a.uid,to.row,to.col,DIR_TO_IDX[a.dir||'RIGHT']??0]:[19,a.uid,to.idx];
+    } else if(t==='g.ready') out[i]=[0];
+    else if(t==='g.buy') out[i]=[1,a.slot];
+    else if(t==='g.sell') out[i]=[2,a.uid];
+    else if(t==='g.refresh') out[i]=[3];
+    else if(t==='g.freeze') out[i]=[4];
+    else if(t==='g.levelUp') out[i]=[5];
+    else if(t==='g.equip') out[i]=[7,a.itemUid,a.targetUid,a.replaceUid==null?-1:a.replaceUid];
+    else if(t==='g.destroy') out[i]=[8,a.uid];
+    else if(t==='g.reward') out[i]=[9,a.idx];
+    else if(t==='g.command') {
+      const tgt=a.target;
+      if(!tgt||Object.keys(tgt).length===0) out[i]=[10];
+      else if('uid' in tgt) out[i]=[11,0,tgt.uid];
+      else if('slot' in tgt) out[i]=[11,1,tgt.slot];
+      else if('row' in tgt&&'col' in tgt) out[i]=[11,2,tgt.row,tgt.col];
+      else throw Error('Unsupported compact g.command target: '+JSON.stringify(tgt));
+    } else if(t==='g.commandChoice') out[i]=[12,a.idx];
+    else if(t==='g.choice') out[i]=[13,a.idx];
+    else if(t==='g.bondGroup') out[i]=[14,a.idx];
+    else if(t==='g.infoReady') out[i]=[15];
+    else if(t==='g.band') out[i]=[16,a.bandId];
+    else if(t==='g.bandSkip') out[i]=[17];
+    else if(t==='g.diyBring') out[i]=[18];
+    else throw Error('Unsupported compact action type: '+t);
+  }
+  return out;
+}
 
 function compactTeamDetail(m,ps,phase) {
   if(phase!=='PREP'&&phase!=='SP_DRAFT')return null;
@@ -68,6 +105,7 @@ export class LayoutSession extends RoomSession {
     this.pending=null;this.layoutFailures=new Map();
     this.layoutStats={attempts:0,complete:0,blocked:0,fallbacks:0,engine_moves:0,empty_ready:0};
     this._teamDetailCache=[null,null,null,null];this._teamDetailKey=null;
+    this._teamOwnCache=[null,null,null,null];this._teamOwnKey=null;
     return super.reset(...args);
   }
   _next(previous=null) {
@@ -89,9 +127,9 @@ export class LayoutSession extends RoomSession {
     const pub=m.publicView(),ps=m.order[frame.seat];
     const own=fullOwn(ps);
     this.frame.own=own;
-    this.frame.actions=actionsFor(m,ps,pub,own).filter(a=>!this.rejected.has(JSON.stringify(a)));
+    const rawActions=actionsFor(m,ps,pub,own);
+    this.frame.actions=this.rejected.size?rawActions.filter(a=>!this.rejected.has(JSON.stringify(a))):rawActions;
     frame.own=this.compact?compactOwn(own):own;
-    delete frame.cactions;
     frame.actions=this.frame.actions;
     frame.inventory_schema='full-engine-inventory/1';
     frame.pub.players=pub.players;frame.pub.bossPairs=pub.bossPairs;frame.pub.teamLp=pub.teamLp;
@@ -103,6 +141,13 @@ export class LayoutSession extends RoomSession {
       if(this._teamDetailKey!==dkey) {
         this._teamDetailKey=dkey;
         this._teamDetailCache=[null,null,null,null];
+        this._teamOwnCache=[null,null,null,null];
+      }
+      const prevAct=previous?.action?.t;
+      if(previous&&(!LOCAL_PREP_ACTIONS.has(prevAct)||previous.seat!==frame.seat)) {
+        this._teamOwnCache=[null,null,null,null];
+      } else if(previous&&Number.isInteger(previous.seat)&&previous.seat>=0&&previous.seat<4) {
+        this._teamOwnCache[previous.seat]=null;
       }
       if(previous&&Number.isInteger(previous.seat)&&previous.seat>=0&&previous.seat<4&&previous.seat!==frame.seat) {
         this._teamDetailCache[previous.seat]=null;
@@ -112,28 +157,35 @@ export class LayoutSession extends RoomSession {
         if(this._teamDetailCache[p.seat]===null)this._teamDetailCache[p.seat]=compactTeamDetail(m,p,frame.phase);
         return this._teamDetailCache[p.seat];
       });
+      if(this.compact)this._teamOwnCache[frame.seat]=frame.own;
+      frame.team=m.order.map((p,i)=>{
+        let cachedOwn=this._teamOwnCache[p.seat];
+        if(cachedOwn===null){cachedOwn=compactOwn(fullOwn(p));this._teamOwnCache[p.seat]=cachedOwn;}
+        return {seat:p.seat,own:cachedOwn,detail:teamDetails[i]};
+      });
     } else if(frame.phase==='SP_DRAFT') {
       teamDetails=m.order.map(p=>p.seat===frame.seat?(frame.detail||compactTeamDetail(m,p,frame.phase)):compactTeamDetail(m,p,frame.phase));
+      frame.team=m.order.map((p,i)=>({seat:p.seat,own:(p.seat===frame.seat&&this.compact)?frame.own:compactOwn(fullOwn(p)),detail:teamDetails[i]}));
     } else {
       teamDetails=m.order.map(()=>null);
+      frame.team=m.order.map((p,i)=>({seat:p.seat,own:(p.seat===frame.seat&&this.compact)?frame.own:compactOwn(fullOwn(p)),detail:teamDetails[i]}));
     }
-    frame.team=m.order.map((p,i)=>({seat:p.seat,own:compactOwn(fullOwn(p)),detail:teamDetails[i]}));
     frame.teamMeta=m.order.map(p=>({seat:p.seat,ready:!!p.ready,bossMate:m.bossMateView(p)}));
     frame.previous=previous;frame.layout_stats={...this.layoutStats};
     if(this.pending) {
       if(ps.playerId!==this.pending.playerId)throw Error('Layout seat changed');
       frame.layout_spec=this.pending;
       this.frame.actions=[{t:'g.ready',ready:true}];
-      if(frame.cactions)frame.cactions=[[0]];else frame.actions=this.frame.actions;
+      if(this.compact){frame.cactions=[[0]];delete frame.actions;}else{frame.actions=this.frame.actions;delete frame.cactions;}
     } else if(frame.phase==='PREP') {
-      const keep=this.frame.actions.map((a,i)=>({a,i})).filter(({a})=>{
-        if(a.t!=='g.move')return true;
-        // Economy chooses purchases and items; target layout chooses roster and positioning.
-        return ps.find(a.uid)?.area==='temp';
-      });
-      this.frame.actions=keep.map(x=>x.a);
-      if(frame.cactions)frame.cactions=keep.map(x=>frame.cactions[x.i]);else frame.actions=this.frame.actions;
+      const keep=this.frame.actions.filter(a=>a.t!=='g.move'||ps.find(a.uid)?.area==='temp');
+      this.frame.actions=keep;
       if(!keep.length)throw Error('No economy action');
+      if(this.compact){frame.cactions=compactActions(keep);delete frame.actions;}else{frame.actions=keep;delete frame.cactions;}
+    } else if(this.compact) {
+      frame.cactions=compactActions(this.frame.actions);delete frame.actions;
+    } else {
+      delete frame.cactions;
     }
     return frame;
   }

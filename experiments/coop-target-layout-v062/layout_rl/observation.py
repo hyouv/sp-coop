@@ -10,7 +10,7 @@ def encode_observation(frame,catalog,prep,layout=False):
     n=121+max(max(0,len(v.get('temp') or [])-5) for v in views)
     cat=np.zeros((5*n,12),np.int32);cont=np.zeros((5*n,CONT_DIM),np.float32);valid=np.zeros(5*n,bool)
     dec=encode_frame_into(frame,catalog,cat[:n],cont[:n],valid[:n],prep_steps=prep[frame['seat']])
-    encode_team_into(frame,catalog,cat[n:],cont[n:],valid[n:],prep)
+    encode_team_into(frame,catalog,cat[n:],cont[n:],valid[n:],prep,own_encoded=(cat[:n],cont[:n],valid[:n]))
     if layout:cont[::n,0]=1.
     return (cat,cont,valid),dec
 
