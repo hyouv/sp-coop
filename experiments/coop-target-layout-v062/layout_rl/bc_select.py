@@ -38,6 +38,11 @@ class ValidationMetrics:
             values=-out['log_prob'][group['indices']]/group['scale']
             key=kind+'_nll';self.sums[key]+=float(values.sum());self.counts[key]+=len(values)
         self.sums['value_mse']+=float((out['value']-batch['returns']).square().sum());self.counts['value_mse']+=batch['size']
+        if batch.get('has_aux') and 'aux_raw' in out:
+            from .distributional import auxiliary_loss
+            _,aux_parts=auxiliary_loss(out['aux_raw'],batch)
+            self.sums['aux_loss']+=float(aux_parts['aux_loss'])*batch['size'];self.counts['aux_loss']+=batch['size']
+            self.sums['aux_victory_acc']+=float(aux_parts['aux_victory_acc'])*batch['size'];self.counts['aux_victory_acc']+=batch['size']
         for branch in batch['branches']:
             if branch['kind']!='economy':continue
             group=batch['reductions']['economy'];nll=-out['log_prob'][group['indices']]
@@ -65,14 +70,16 @@ def validate(model,paths,indices,stream,workers):
     return metrics.result()
 
 
-def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config=None):
+def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config=None,initial_checkpoint=None):
     report=json.loads((dataset/'encoding-report.json').read_text());shards=report['shards'];paths=[r['path'] for r in shards]
     if len(shards)!=600:raise ValueError('Expected 600 teacher rooms')
     for shard in shards:
         if digest(shard['path'])!=shard['sha256']:raise ValueError('Teacher shard changed')
     split=room_split(shards);catalog=get_catalog(DATA)
+    init_path=Path(initial_checkpoint).resolve() if initial_checkpoint is not None else (ROOT/'initial/random-full-inventory.pt')
+    aux_coef=float(ppo_cfg.get('aux_coefficient',0.25))
     bc_cfg=dict(ppo_cfg,learning_rates=dict(actor=1e-4,adapter=1e-4,critic=3e-4,layout=3e-4),weight_decay=.01,optimizer_eps=1e-5,
-        bc=dict(epochs=epochs,minibatch=256,rooms_per_block=8,validation_ratio=.1,value_coefficient=.25,
+        bc=dict(epochs=epochs,minibatch=256,rooms_per_block=8,validation_ratio=.1,value_coefficient=.25,aux_coefficient=aux_coef,
             selection='validation economy mean NLL + layout mean per-entity NLL',seed=20261204))
     steps=seen=0;first_epoch=1;first_block=0;best_score=float('inf');best_epoch=0
     if resume:
@@ -86,13 +93,13 @@ def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config
         best_score=state['best_score'];best_epoch=state['best_epoch']
     else:
         output.mkdir(parents=True,exist_ok=False)
-        model,_,_,payload=load(ROOT/'initial/random-full-inventory.pt',catalog,'cuda',restore_rng=True)
+        model,_,_,payload=load(init_path,catalog,'cuda',restore_rng=True)
         if payload['extra']['update']!=0 or payload['optimizer']['state']:raise ValueError('Untouched random initialization required')
         opt,groups=make_optimizer(model,bc_cfg)
         provenance=dict(source_check(),source_snapshot=source_snapshot(output),split=split,
             bc_origin=dict(completed=False,rooms=600,training_rooms=split['training_rooms'],validation_rooms=split['validation_rooms'],
                 dataset=str(dataset),encoding_report_sha256=digest(dataset/'encoding-report.json'),epochs=epochs,
-                initial_checkpoint=str(ROOT/'initial/random-full-inventory.pt'),initial_sha256=digest(ROOT/'initial/random-full-inventory.pt')))
+                initial_checkpoint=str(init_path),initial_sha256=digest(init_path)))
     atomic_json(output/'split.json',dict(split,training_rooms=[shards[i] for i in split['training_indices']],validation_rooms=[shards[i] for i in split['validation_indices']]))
     atomic_json(output/'config.json',dict(bc=bc_cfg,ppo=ppo_cfg,workers=workers,provenance=provenance))
     def progress(data):
@@ -118,7 +125,7 @@ def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config
                         tick=time.perf_counter();rows=prefetch.take(block);perm=torch.randperm(len(rows));totals=[]
                         with CudaBatchPrefetch(rows,perm,copy_stream=stream) as batches:
                             for batch in batches:
-                                with amp_autocast('cuda',True):out=evaluate_prepared(model,batch);loss,parts=prepared_objective(out,batch)
+                                with amp_autocast('cuda',True):out=evaluate_prepared(model,batch);loss,parts=prepared_objective(out,batch,value_bins=model.value_bins,aux_coefficient=aux_coef)
                                 opt.zero_grad(set_to_none=True);loss.backward()
                                 norms=[torch.nn.utils.clip_grad_norm_(ps,.5,error_if_nonfinite=False).to(loss.device) for ps in groups.values()]
                                 if not torch.isfinite(torch.stack([loss.detach(),*norms])).all():raise FloatingPointError('Nonfinite BC gradient/loss')
@@ -162,12 +169,13 @@ def main():
     parser.add_argument('--dataset',type=Path,default=ROOT/'datasets/bot600_full_inventory_20261203')
     parser.add_argument('--config',type=Path,default=ROOT/'config/ppo-coop-seat.json')
     parser.add_argument('--export-config',type=Path,default=ROOT/'config/ppo-coop-seat-bc10.json')
+    parser.add_argument('--initial',type=Path,default=ROOT/'initial/random-full-inventory.pt')
     parser.add_argument('--epochs',type=int,default=10)
     parser.add_argument('--workers',type=int,default=16)
     parser.add_argument('--resume',action='store_true')
     args=parser.parse_args();configure(20261204)
     cfg=json.loads(args.config.read_text());validate_config(cfg)
-    train(args.dataset,args.output.resolve(),cfg,args.epochs,args.workers,args.resume,export_config=args.export_config)
+    train(args.dataset,args.output.resolve(),cfg,args.epochs,args.workers,args.resume,export_config=args.export_config,initial_checkpoint=args.initial)
 
 
 if __name__=='__main__':main()

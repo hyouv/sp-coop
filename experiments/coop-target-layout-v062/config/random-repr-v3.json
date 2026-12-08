@@ -1,0 +1,69 @@
+{
+  "schema": "target-layout-training/1",
+  "initialization": "random_all",
+  "seed": 20261208,
+  "model": {
+    "d_model": 384,
+    "n_heads": 8,
+    "n_layers": 8,
+    "dim_ff": 1024,
+    "dropout": 0.0
+  },
+  "workers": 16,
+  "min_batch": 8,
+  "batch_ms": 2,
+  "episodes_per_update": 120,
+  "updates": 10,
+  "epochs": 2,
+  "minibatch": 1024,
+  "microbatch": 256,
+  "learning_rates": {
+    "actor": 2.5e-05,
+    "adapter": 2.5e-05,
+    "layout": 2.5e-05,
+    "critic": 0.0001
+  },
+  "clip_epsilon": 0.2,
+  "target_kl": 0.04,
+  "kl_stop_mode": "epoch",
+  "value_coefficient": 0.5,
+  "entropy_coefficient": 0.004,
+  "max_grad_norm": 0.5,
+  "weight_decay": 0.0001,
+  "optimizer_eps": 1e-08,
+  "train_modes": [
+    "mode_multi_normal"
+  ],
+  "train_probabilities": [
+    1.0
+  ],
+  "train_seed_base": 100000000,
+  "eval_modes": [
+    "mode_multi_normal",
+    "mode_multi_hard",
+    "mode_multi_abyss"
+  ],
+  "eval_episodes_per_mode": 16,
+  "eval_seed": 2200000,
+  "eval_every": 20,
+  "eval_initial": true,
+  "prep_cap": 80,
+  "bf16": true,
+  "training_temperature": 1.0,
+  "evaluation_temperature": 0.0,
+  "break_cycles": false,
+  "cuda_graphs": false,
+  "policy_backend": "gpu_async",
+  "engine_patch": "pegasus-addition-v1",
+  "reward": {
+    "prep_decision": -0.0002,
+    "round_progress": 0.03,
+    "forced_prep": -0.1,
+    "victory": 1.5,
+    "failure": -1.5,
+    "hidden_clear": 0.25,
+    "round_discount": 0.97,
+    "round_gae_lambda": 0.95
+  },
+  "notes": "Fresh random initialization for v3 representation architecture (CONT_DIM=36, cross-seat transformer, mid-layer team fusion, shared-backbone distributional critic + aux heads, geometry-aware dynamic TargetLayout)."
+}

@@ -10,6 +10,7 @@ from torch.nn import functional as F
 from . import runtime
 from stronghold_rl.rollout import STRATEGIC_ACTION_TYPES as _BASE_STRATEGIC_ACTION_TYPES
 from .inventory_codec import TYPE_LEVEL_UP
+from .distributional import two_hot_loss, auxiliary_loss
 
 STRATEGIC_ACTION_TYPES = _BASE_STRATEGIC_ACTION_TYPES | frozenset({TYPE_LEVEL_UP})
 
@@ -125,6 +126,24 @@ def reweight_rooms(episodes,results,cfg):
         if is_hard_mode and result.get('victory'):ep_pol_w=hard_win_w
         elif is_hard_mode and int(result.get('rounds_passed',0))>=13 and boss_dmg_ratio>=0.5:ep_pol_w=hard_boss_w
         else:ep_pol_w=1.
+        aux_victory=1.0 if result.get('victory') else 0.0
+        aux_rounds=min(14.0,float(result.get('rounds_passed',0)))/14.0
+        aux_boss_dmg=boss_dmg_ratio if result.get('boss_damage_ratio') is not None else (1.0 if result.get('victory') else 0.0)
+        seat_round_lp_start={}
+        for tr in ep:
+            s_i=tr.get('seat');r_i=int(tr.get('round',0))
+            if s_i in (0,1,2,3) and 'seat_lp_loss_fractions' in tr and (s_i,r_i) not in seat_round_lp_start:
+                seat_round_lp_start[(s_i,r_i)]=float(tr['seat_lp_loss_fractions'][s_i])
+        term_seat_lp=result.get('seat_lp_loss_fractions')
+        next_lp_map={}
+        for s_i in range(4):
+            rnds=sorted(r_k for (s_k,r_k) in seat_round_lp_start if s_k==s_i)
+            for idx_r,r_k in enumerate(rnds):
+                cur_loss=seat_round_lp_start[(s_i,r_k)]
+                if idx_r+1<len(rnds):nxt_loss=seat_round_lp_start[(s_i,rnds[idx_r+1])]
+                elif term_seat_lp and len(term_seat_lp)==4:nxt_loss=float(term_seat_lp[s_i])
+                else:nxt_loss=cur_loss
+                next_lp_map[(s_i,r_k)]=max(0.0,min(1.0,nxt_loss-cur_loss))
         for i,tr in enumerate(ep):
             final=i==len(ep)-1
             nxt=result if final else ep[i+1]
@@ -133,6 +152,8 @@ def reweight_rooms(episodes,results,cfg):
             prog_r=progress_reward(tr['progress'],progress,rw)
             boss_r=(boss_dmg_coef*boss_dmg_ratio) if (final and boss_dmg_coef>0.) else 0.
             delta_team_lp=max(0.,float(nxt['team_lp_loss_fraction'])-float(tr['team_lp_loss_fraction']))
+            aux_fields=dict(aux_victory=aux_victory,aux_rounds=aux_rounds,aux_boss_dmg=aux_boss_dmg,
+                aux_next_lp_loss=next_lp_map.get((tr.get('seat'),int(tr.get('round',0))),0.0))
             if is_v2:
                 seat=tr.get('seat')
                 if seat not in (0,1,2,3):raise ValueError('seat_local_plus_team_reward_v2 requires an explicit seat in [0,3]')
@@ -178,7 +199,7 @@ def reweight_rooms(episodes,results,cfg):
                     terminal=shared_components['terminal'],hidden=shared_components['hidden'])
                 tr.update(reward=shared_reward+sum(seat_rewards)/4,reward_components=components,
                     shared_reward=shared_reward,seat_rewards=seat_rewards,seat_reward_components=seat_components,
-                    policy_weight=ep_pol_w,round_end=delta>0,discount=rw['round_discount']**delta)
+                    policy_weight=ep_pol_w,round_end=delta>0,discount=rw['round_discount']**delta,**aux_fields)
             else:
                 shop_r=0.
                 if use_shop_level and 'max_shop_levels_by_seat' in tr and 'max_shop_levels_by_seat' in nxt:
@@ -195,7 +216,7 @@ def reweight_rooms(episodes,results,cfg):
                     terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
                     hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
                 tr.update(reward=sum(components.values()),reward_components=components,policy_weight=ep_pol_w,round_end=delta>0,
-                    discount=rw['round_discount']**delta if credit_mode else rw['round_discount'] if delta else 1.)
+                    discount=rw['round_discount']**delta if credit_mode else rw['round_discount'] if delta else 1.,**aux_fields)
 
 
 @torch.no_grad()
@@ -217,14 +238,17 @@ def reference_log_probs(reference,flat,cfg,device):
     return values
 
 
-def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,check_finite=True):
+def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_bins=None,batch=None,check_finite=True):
     device=out['log_prob'].device
     old=torch.tensor([float(r['old_log_prob']) for r in rows],device=device)
     raw=out['log_prob']-old
     if check_finite and not torch.isfinite(raw).all():raise FloatingPointError('Nonfinite PPO ratio')
     logratio=raw.clamp(-20.,20.);ratio=logratio.exp();eps=cfg['clip_epsilon']
     kl=.5*logratio.square();clipped=(ratio.sub(1).abs()>eps).float()
-    value=F.mse_loss(out['value'],returns)
+    if value_bins is not None and 'value_logits' in out:
+        value=two_hot_loss(out['value_logits'],returns,value_bins)
+    else:
+        value=F.mse_loss(out['value'],returns)
     mask=torch.tensor([strategic(r) for r in rows],device=device)
     entropy=torch.where(mask,out['full_entropy']*cfg['strategic_entropy_multiplier'],out['entropy']).mean()
     # Convert the logical-batch conditional mean to a microbatch contribution.
@@ -253,12 +277,18 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,check_
     pol_weights=torch.tensor([float(r.get('policy_weight',1.)) for r in rows],device=device,dtype=row_pol.dtype)
     policy=(row_pol*pol_weights).mean()
     anchor=.5*(out['log_prob']-ref).square().mean() if ref is not None else value.new_zeros(())
+    aux_coef=float(cfg.get('aux_coefficient',0.25))
+    aux_loss=value.new_zeros(())
+    aux_vic_acc=value.new_zeros(())
+    if not cfg.get('critic_only') and aux_coef>0 and 'aux_raw' in out and batch is not None and batch.get('has_aux'):
+        aux_loss,aux_parts=auxiliary_loss(out['aux_raw'],batch)
+        aux_vic_acc=aux_parts['aux_victory_acc']
     if cfg.get('critic_only'):
         loss=value;policy=policy.detach()*0;anchor=anchor.detach()*0;kl=kl.detach()*0;clipped=clipped*0
     else:
         if cfg['reference_coefficient']>0 and ref is None:raise ValueError('Missing frozen reference probabilities')
-        loss=policy+cfg['value_coefficient']*value-cfg['entropy_coefficient']*entropy-cfg['strategic_entropy_coefficient']*bonus+cfg['reference_coefficient']*anchor
-    return loss,dict(policy=policy,value=value,entropy=entropy,strategic_entropy=bonus,reference_penalty=anchor,kl=kl,clip_fraction=clipped)
+        loss=policy+cfg['value_coefficient']*value+aux_coef*aux_loss-cfg['entropy_coefficient']*entropy-cfg['strategic_entropy_coefficient']*bonus+cfg['reference_coefficient']*anchor
+    return loss,dict(policy=policy,value=value,aux_loss=aux_loss,aux_victory_acc=aux_vic_acc,entropy=entropy,strategic_entropy=bonus,reference_penalty=anchor,kl=kl,clip_fraction=clipped)
 
 
 def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
@@ -285,10 +315,11 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
         if device not in _COPY_STREAMS:_COPY_STREAMS[device]=torch.cuda.Stream(device=device)
         stream=_COPY_STREAMS[device]
     from contextlib import nullcontext
-    metric_keys=('loss','policy','value','entropy','strategic_entropy','reference_penalty','kl','clip_fraction')
+    metric_keys=('loss','policy','value','aux_loss','aux_victory_acc','entropy','strategic_entropy','reference_penalty','kl','clip_fraction')
     group_names=list(groups)
     adv_device=adv.to(device);returns_device=returns.to(device)
     refs_device=refs.to(device) if refs is not None else None
+    value_bins=getattr(model,'value_bins',None)
     for epoch in range(cfg['epochs']):
         order=torch.randperm(len(flat));order_device=order.to(device)
         epoch_metrics=[];branch_sums={};branch_clips={};branch_counts={}
@@ -310,7 +341,8 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
                         with amp_autocast(device,cfg['bf16']):
                             out=evaluate_prepared(model,batch)
                             loss,info=objective(out,subrows,adv_device[subdev],returns_device[subdev],cfg,
-                                refs_device[subdev] if refs_device is not None else None,n,nstrat,check_finite=False)
+                                refs_device[subdev] if refs_device is not None else None,n,nstrat,
+                                value_bins=value_bins,batch=batch,check_finite=False)
                         old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
                         finite=finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
                         if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:

@@ -6,7 +6,9 @@ import numpy as np
 from .model import TargetPolicy,PolicyConfig
 from .ppo import make_optimizer
 
-SCHEMA='target-layout-checkpoint/1'
+SCHEMA='target-layout-checkpoint/2'
+OBS_SCHEMA='five-variable-inventory-views+layout_flag+growth_geom/3'
+ACT_SCHEMA='economy19+joint_roster_layout145/2'
 
 def rng_state():
     return dict(torch=torch.get_rng_state(),cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
@@ -16,7 +18,7 @@ def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pendi
     path=Path(path)
     payload=dict(schema=SCHEMA,config=model.cfg.to_dict(),state_dict=model.state_dict(),optimizer=optimizer.state_dict(),
         training_config=cfg,extra=dict(update=update,best_score=best,initialization=cfg['initialization'],evaluation_pending=evaluation_pending),rng=rng_state(),
-        observation_schema='five-variable-inventory-views+layout_flag/2',action_schema='economy19+joint_roster_layout145/2',
+        observation_schema=OBS_SCHEMA,action_schema=ACT_SCHEMA,
         provenance=provenance or {})
     temp=path.with_suffix('.tmp')
     torch.save(payload,temp)
@@ -24,9 +26,9 @@ def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pendi
 
 def load(path,catalog,device='cuda',restore_rng=False,load_optimizer=True,optimizer_cfg=None):
     payload=torch.load(path,map_location='cpu',weights_only=False)
-    if payload.get('schema')!=SCHEMA:raise ValueError('Only new target-layout checkpoints are compatible; old PPO resume is forbidden')
-    if payload.get('action_schema')!='economy19+joint_roster_layout145/2':raise ValueError('Action schema mismatch')
-    if payload.get('observation_schema')!='five-variable-inventory-views+layout_flag/2':raise ValueError('Observation schema mismatch')
+    if payload.get('schema')!=SCHEMA:raise ValueError('Only v3 representation target-layout checkpoints are compatible; old PPO resume is forbidden')
+    if payload.get('action_schema')!=ACT_SCHEMA:raise ValueError('Action schema mismatch')
+    if payload.get('observation_schema')!=OBS_SCHEMA:raise ValueError('Observation schema mismatch')
     model=TargetPolicy(catalog,PolicyConfig.from_dict(payload['config'])).to(device)
     model.load_state_dict(payload['state_dict'],strict=True)
     optimizer,groups=make_optimizer(model,optimizer_cfg if optimizer_cfg is not None else payload['training_config'])
