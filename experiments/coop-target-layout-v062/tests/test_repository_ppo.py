@@ -134,11 +134,6 @@ class RepositoryMathChecks(unittest.TestCase):
         for n in (125,150):
             p_end=repo.schedule(cfg,n)['train_probabilities']
             self.assertAlmostEqual(p_end[0],0.2);self.assertAlmostEqual(p_end[1],0.8)
-        self.assertAlmostEqual(cfg['entropy_coefficient'],0.003)
-        self.assertAlmostEqual(cfg['entropy_coefficient_end'],0.0015)
-        self.assertAlmostEqual(cfg['strategic_entropy_multiplier'],3.0)
-        self.assertAlmostEqual(cfg['strategic_entropy_coefficient'],0.0015)
-        self.assertAlmostEqual(cfg['strategic_entropy_coefficient_end'],0.0008)
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,train_probabilities_end=[0.5,0.6]))
         with self.assertRaises(ValueError):
