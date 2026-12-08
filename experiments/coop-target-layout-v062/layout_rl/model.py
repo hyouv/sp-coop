@@ -7,6 +7,8 @@ from torch import nn
 from torch.nn import functional as F
 from . import runtime
 from .inventory_team import CoopPolicy
+from .inventory_codec import CAT_STAGE
+from .geometry import GEOM_DIM, get_range_geometry
 from stronghold_rl.model import PolicyConfig, amp_autocast
 
 STASH=144
@@ -101,11 +103,19 @@ class TargetPolicy(CoopPolicy):
         self.layout_tile=nn.Linear(d,w)
         self.layout_facing=nn.Embedding(4,w)
         self.layout_stash=nn.Parameter(torch.randn(w)*.02)
+        self.layout_geom_proj=nn.Linear(GEOM_DIM,w)
+        self.layout_occ_proj=nn.Linear(w,w)
+        nn.init.zeros_(self.layout_occ_proj.weight);nn.init.zeros_(self.layout_occ_proj.bias)
         self.layout_gru=nn.GRUCell(w,w)
         self.layout_width=w
         self.catalog=catalog
+        geom=get_range_geometry(catalog)
+        self.register_buffer('range_geom_table',torch.from_numpy(geom.table),persistent=False)
+        self.register_buffer('entity_range_idx',torch.from_numpy(geom.entity_range_idx),persistent=False)
+        self._cpu_geom_table=geom.table
+        self._cpu_entity_range_idx=geom.entity_range_idx
         self.cpu_layout_decode=True
-        self._cpu_gru_cache=None
+        self._cpu_layout_cache=None
         self.configure_trainable('full')
 
     def randomize_all(self):
@@ -115,7 +125,16 @@ class TargetPolicy(CoopPolicy):
             if isinstance(m,nn.MultiheadAttention):m._reset_parameters()
             elif isinstance(m,(nn.Linear,nn.Embedding,nn.LayerNorm,nn.GRUCell)):m.reset_parameters()
         nn.init.normal_(self.layout_stash,std=.02)
+        nn.init.zeros_(self.critic_head[-1].weight);nn.init.zeros_(self.critic_head[-1].bias)
+        nn.init.zeros_(self.team_mid_out.weight);nn.init.zeros_(self.team_mid_out.bias)
+        nn.init.zeros_(self.team_out.weight);nn.init.zeros_(self.team_out.bias)
+        nn.init.zeros_(self.layout_occ_proj.weight);nn.init.zeros_(self.layout_occ_proj.bias)
         self.configure_trainable('full')
+
+    def _layout_stage_boss(self,cat,cont):
+        stage_idx=cat[:,2,CAT_STAGE].long().clamp(0,self.range_geom_table.shape[0]-1)
+        is_boss=(cont[:,2,7]>0.5).long()
+        return stage_idx,is_boss
 
     def _layout_context(self,h):
         tiles=self.layout_tile(h[:,12:48])
@@ -123,27 +142,54 @@ class TargetPolicy(CoopPolicy):
         keys=torch.cat((keys,self.layout_stash[None,None].expand(len(h),1,-1)),1)
         return keys,torch.tanh(self.layout_global(h[:,0]))
 
-    def _layout_logits(self,h,keys,hidden,source,entity,kind):
-        b=torch.arange(len(h),device=h.device)
-        unit=self.layout_unit(h[b,source]+self.entity_emb(entity)+self.layout_kind(kind))
-        logits=torch.einsum('bd,bkd->bk',torch.tanh(unit+hidden),keys)/math.sqrt(self.layout_width)
-        return logits,unit
+    def _layout_step_logits(self,query,keys,tile_occ,geom_step):
+        # query: [B, w], keys: [B, 145, w], tile_occ: [B, 36, w], geom_step: [B, 144, GEOM_DIM]
+        scale=math.sqrt(self.layout_width)
+        logits=torch.einsum('bd,bkd->bk',query,keys)
+        occ_scores=torch.einsum('bd,bcd->bc',query,tile_occ).repeat_interleave(4,dim=1)
+        q_geom=F.linear(query,self.layout_geom_proj.weight.t())
+        geom_scores=torch.einsum('bg,bkg->bk',q_geom,geom_step.to(query.dtype))+(query*self.layout_geom_proj.bias).sum(-1,keepdim=True)
+        logits=torch.cat((logits[:,:144]+occ_scores+geom_scores,logits[:,144:]),dim=1)
+        return logits/scale
 
-    def _cpu_layout_gru_weights(self):
-        weights=(self.layout_gru.weight_ih,self.layout_gru.weight_hh,self.layout_gru.bias_ih,self.layout_gru.bias_hh)
+    def _layout_step_update(self,unit,selected,active,keys,hidden,tile_occ,geom_step):
+        b=len(unit);ar=torch.arange(b,device=unit.device)
+        placed=active&(selected!=STASH)
+        cell=(selected//4).clamp_max(35)
+        d_idx=(selected%4).clamp_max(3)
+        safe_sel=selected.clamp_max(143)
+        sel_geom=geom_step[ar,safe_sel].to(unit.dtype)
+        sel_geom_key=self.layout_geom_proj(sel_geom)*placed.unsqueeze(-1)
+        sel_occ_key=tile_occ[ar,cell]*placed.unsqueeze(-1)
+        sel_key=keys[ar,selected]+sel_geom_key+sel_occ_key
+        next_hidden=self.layout_gru(unit+sel_key,hidden)
+        hidden=torch.where(active[:,None],next_hidden,hidden)
+        occ_delta=self.layout_occ_proj(unit+self.layout_facing.weight[d_idx])*placed.unsqueeze(-1)
+        tile_occ=tile_occ.scatter_add(1,cell[:,None,None].expand(-1,1,self.layout_width),occ_delta[:,None,:])
+        return hidden,tile_occ
+
+    def _cpu_layout_weights(self):
+        weights=(
+            self.layout_gru.weight_ih,self.layout_gru.weight_hh,self.layout_gru.bias_ih,self.layout_gru.bias_hh,
+            self.layout_geom_proj.weight,self.layout_geom_proj.bias,
+            self.layout_occ_proj.weight,self.layout_occ_proj.bias,
+            self.layout_facing.weight,
+        )
         key=tuple((id(w),w._version) for w in weights)
-        if self._cpu_gru_cache is None or self._cpu_gru_cache[0]!=key:
-            self._cpu_gru_cache=(key,tuple(w.detach().float().cpu() for w in weights))
-        return self._cpu_gru_cache[1]
+        if self._cpu_layout_cache is None or self._cpu_layout_cache[0]!=key:
+            self._cpu_layout_cache=(key,tuple(w.detach().float().cpu() for w in weights))
+        return self._cpu_layout_cache[1]
 
     @torch.no_grad()
-    def prepare_layout_cpu(self,specs,*,encoded,device='cuda',bf16=False):
+    def prepare_layout_cpu(self,specs,*,encoded,cat,cont,device='cuda',bf16=False):
         rows=[expand_spec(s,self.catalog) for s in specs]
         lengths=[len(x) for x in rows];b=len(rows);max_steps=max(lengths,default=0)
         h,values=encoded
         values_list=values.float().cpu().tolist()
         if max_steps==0:
             return dict(rows=rows,lengths=lengths,max_steps=0,values_list=values_list)
+        stage_cpu=cat[:,2,CAT_STAGE].long().clamp(0,self._cpu_geom_table.shape[0]-1).cpu().numpy()
+        boss_cpu=(cont[:,2,7]>0.5).long().cpu().numpy()
         with amp_autocast(device,bf16):
             keys,hidden=self._layout_context(h)
             source_cpu=torch.zeros((b,max_steps),dtype=torch.long)
@@ -157,7 +203,8 @@ class TargetPolicy(CoopPolicy):
             units=self.layout_unit(h[b_idx,source_dev]+self.entity_emb(entity_dev)+self.layout_kind(kind_dev))
         return dict(rows=rows,lengths=lengths,max_steps=max_steps,values_list=values_list,
             keys_cpu=keys.float().cpu(),hidden_cpu=hidden.float().cpu(),units_cpu=units.float().cpu(),
-            gru_weights=self._cpu_layout_gru_weights())
+            entity_cpu=entity_cpu.numpy(),stage_cpu=stage_cpu,boss_cpu=boss_cpu,
+            layout_weights=self._cpu_layout_weights())
 
     @torch.no_grad()
     def decode_layout_cpu(self,specs,rngs,prepared,*,temperature=1.):
@@ -166,8 +213,10 @@ class TargetPolicy(CoopPolicy):
         b=len(rows);used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows];step_lps=[[] for _ in rows]
         if max_steps>0:
             keys_cpu=prepared['keys_cpu'];hidden_cpu=prepared['hidden_cpu'];units_cpu=prepared['units_cpu']
-            w_ih,w_hh,b_ih,b_hh=prepared['gru_weights']
+            entity_np=prepared['entity_cpu'];stage_np=prepared['stage_cpu'];boss_np=prepared['boss_cpu']
+            w_ih,w_hh,b_ih,b_hh,w_geom,b_geom,w_occ,b_occ,facing_w=prepared['layout_weights']
             scale=math.sqrt(self.layout_width);ar_cpu=torch.arange(b)
+            tile_occ=torch.zeros((b,36,self.layout_width),dtype=torch.float32)
             lp_cpu=torch.zeros(b,dtype=torch.float32);ent_cpu=torch.zeros(b,dtype=torch.float32)
             for step in range(max_steps):
                 active=torch.tensor([step<n for n in lengths],dtype=torch.bool)
@@ -176,7 +225,14 @@ class TargetPolicy(CoopPolicy):
                     if step<len(r):cpu_mask[i]=choice_mask(r[step],specs[i],used[i],ops[i])
                     else:cpu_mask[i,STASH]=True
                 mask_cpu=torch.from_numpy(cpu_mask)
-                logits=torch.einsum('bd,bkd->bk',torch.tanh(units_cpu[:,step]+hidden_cpu),keys_cpu)/scale
+                r_idx=self._cpu_entity_range_idx[entity_np[:,step]]
+                geom_step=torch.from_numpy(self._cpu_geom_table[stage_np,boss_np,r_idx])
+                query=torch.tanh(units_cpu[:,step]+hidden_cpu)
+                logits=torch.einsum('bd,bkd->bk',query,keys_cpu)
+                occ_scores=torch.einsum('bd,bcd->bc',query,tile_occ).repeat_interleave(4,dim=1)
+                q_geom=F.linear(query,w_geom.t())
+                geom_scores=torch.einsum('bg,bkg->bk',q_geom,geom_step)+(query*b_geom).sum(-1,keepdim=True)
+                logits=torch.cat((logits[:,:144]+occ_scores+geom_scores,logits[:,144:]),dim=1)/scale
                 raw=logits.masked_fill(~mask_cpu,-1e9);logs=F.log_softmax(raw,-1)
                 if temperature==0:selected=raw.argmax(-1)
                 else:
@@ -186,8 +242,16 @@ class TargetPolicy(CoopPolicy):
                 step_lp=logs.gather(1,selected[:,None]).squeeze(1)
                 lp_cpu+=step_lp*active
                 ent_cpu+=-(logs*logs.exp()).sum(-1)*active
-                next_hidden=torch._VF.gru_cell(units_cpu[:,step]+keys_cpu[ar_cpu,selected],hidden_cpu,w_ih,w_hh,b_ih,b_hh)
+                placed=active&(selected!=STASH)
+                cell=(selected//4).clamp_max(35);d_idx=(selected%4).clamp_max(3)
+                sel_geom=geom_step[ar_cpu,selected.clamp_max(143)]
+                sel_geom_key=F.linear(sel_geom,w_geom,b_geom)*placed.unsqueeze(-1)
+                sel_occ_key=tile_occ[ar_cpu,cell]*placed.unsqueeze(-1)
+                sel_key=keys_cpu[ar_cpu,selected]+sel_geom_key+sel_occ_key
+                next_hidden=torch._VF.gru_cell(units_cpu[:,step]+sel_key,hidden_cpu,w_ih,w_hh,b_ih,b_hh)
                 hidden_cpu=torch.where(active[:,None],next_hidden,hidden_cpu)
+                occ_delta=F.linear(units_cpu[:,step]+facing_w[d_idx],w_occ,b_occ)*placed.unsqueeze(-1)
+                tile_occ=tile_occ.scatter_add(1,cell[:,None,None].expand(-1,1,self.layout_width),occ_delta[:,None,:])
                 step_lp_list=step_lp.tolist()
                 for i,choice in enumerate(selected.tolist()):
                     if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
@@ -213,48 +277,55 @@ class TargetPolicy(CoopPolicy):
         if temperature<0:raise ValueError('Sampling temperature must be nonnegative')
         with amp_autocast(device,bf16):
             if encoded is None:
-                h=self.encode_tokens(cat.to(device),cont.to(device),valid.to(device))
+                cat_dev=cat.to(device);cont_dev=cont.to(device);valid_dev=valid.to(device)
+                h=self.encode_tokens(cat_dev,cont_dev,valid_dev)
                 values=self.predict_values(h[:,1]).clone()
-            else:h,values=encoded
+            else:
+                h,values=encoded
+                cat_dev=cat.to(device) if cat.device!=h.device else cat
+                cont_dev=cont.to(device) if cont.device!=h.device else cont
         use_cpu=(self.cpu_layout_decode if decode_on_cpu is None else bool(decode_on_cpu)) and h.device.type!='cpu'
         if use_cpu:
-            return self.decode_layout_cpu(specs,rngs,self.prepare_layout_cpu(specs,encoded=(h,values),device=device,bf16=bf16),temperature=temperature)
+            return self.decode_layout_cpu(specs,rngs,self.prepare_layout_cpu(specs,encoded=(h,values),cat=cat_dev,cont=cont_dev,device=device,bf16=bf16),temperature=temperature)
         rows=[expand_spec(s,self.catalog) for s in specs]
         used=[set() for _ in rows];ops=[[] for _ in rows];choices=[[] for _ in rows];masks=[[] for _ in rows];step_lps=[[] for _ in rows]
         lengths=[len(x) for x in rows];b=len(rows);max_steps=max(lengths,default=0)
         with amp_autocast(device,bf16):
             keys,hidden=self._layout_context(h)
+            stage_idx,is_boss=self._layout_stage_boss(cat_dev,cont_dev)
+            tile_occ=torch.zeros((b,36,self.layout_width),dtype=keys.dtype,device=h.device)
             lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp)
-            with amp_autocast(device,bf16):
-                for step in range(max_steps):
-                    active=torch.tensor([step<n for n in lengths],device=h.device)
-                    source=torch.tensor([r[step]['source'] if step<len(r) else 0 for r in rows],device=h.device)
-                    entity=torch.tensor([r[step]['entity'] if step<len(r) else 0 for r in rows],device=h.device)
-                    kind=torch.tensor([r[step]['kind'] if step<len(r) else 0 for r in rows],device=h.device)
-                    cpu_mask=np.zeros((b,145),bool)
-                    for i,r in enumerate(rows):
-                        if step<len(r):cpu_mask[i]=choice_mask(r[step],specs[i],used[i],ops[i])
-                        else:cpu_mask[i,STASH]=True
-                    mask=torch.from_numpy(cpu_mask).to(h.device)
-                    logits,unit=self._layout_logits(h,keys,hidden,source,entity,kind)
-                    raw=logits.float().masked_fill(~mask,-1e9);logs=F.log_softmax(raw,-1)
-                    if temperature==0:selected=raw.argmax(-1)
-                    else:
-                        probs=F.softmax((logits.float()/temperature).masked_fill(~mask,-1e9),-1)
-                        uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],device=h.device,dtype=torch.float32).clamp(1e-7,1-1e-7)
-                        selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
-                    step_lp=logs.gather(1,selected[:,None]).squeeze(1)
-                    lp+=step_lp*active
-                    entropy+=-(logs*logs.exp()).sum(-1)*active
-                    next_hidden=self.layout_gru(unit+keys[torch.arange(b,device=h.device),selected],hidden)
-                    hidden=torch.where(active[:,None],next_hidden,hidden)
-                    step_lp_list=step_lp.cpu().tolist()
-                    for i,choice in enumerate(selected.cpu().tolist()):
-                        if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
-                        if step>=lengths[i]:continue
-                        choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()));step_lps[i].append(float(step_lp_list[i]))
-                        if rows[i][step]['kind']==0:ops[i].append(choice)
-                        if choice!=STASH:used[i].add(choice//4)
+            ar=torch.arange(b,device=h.device)
+            for step in range(max_steps):
+                active=torch.tensor([step<n for n in lengths],device=h.device)
+                source=torch.tensor([r[step]['source'] if step<len(r) else 0 for r in rows],device=h.device)
+                entity=torch.tensor([r[step]['entity'] if step<len(r) else 0 for r in rows],device=h.device)
+                kind=torch.tensor([r[step]['kind'] if step<len(r) else 0 for r in rows],device=h.device)
+                cpu_mask=np.zeros((b,145),bool)
+                for i,r in enumerate(rows):
+                    if step<len(r):cpu_mask[i]=choice_mask(r[step],specs[i],used[i],ops[i])
+                    else:cpu_mask[i,STASH]=True
+                mask=torch.from_numpy(cpu_mask).to(h.device)
+                unit=self.layout_unit(h[ar,source]+self.entity_emb(entity)+self.layout_kind(kind))
+                geom_step=self.range_geom_table[stage_idx,is_boss,self.entity_range_idx[entity]]
+                logits=self._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
+                raw=logits.float().masked_fill(~mask,-1e9);logs=F.log_softmax(raw,-1)
+                if temperature==0:selected=raw.argmax(-1)
+                else:
+                    probs=F.softmax((logits.float()/temperature).masked_fill(~mask,-1e9),-1)
+                    uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],device=h.device,dtype=torch.float32).clamp(1e-7,1-1e-7)
+                    selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
+                step_lp=logs.gather(1,selected[:,None]).squeeze(1)
+                lp+=step_lp*active
+                entropy+=-(logs*logs.exp()).sum(-1)*active
+                hidden,tile_occ=self._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
+                step_lp_list=step_lp.cpu().tolist()
+                for i,choice in enumerate(selected.cpu().tolist()):
+                    if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
+                    if step>=lengths[i]:continue
+                    choices[i].append(choice);masks[i].append(torch.from_numpy(cpu_mask[i].copy()));step_lps[i].append(float(step_lp_list[i]))
+                    if rows[i][step]['kind']==0:ops[i].append(choice)
+                    if choice!=STASH:used[i].add(choice//4)
         lp_list=lp.cpu().tolist();values_list=values.float().cpu().tolist()
         ent_list=(entropy/torch.tensor(lengths,device=h.device).clamp_min(1)).cpu().tolist()
         records=[]
@@ -269,8 +340,11 @@ class TargetPolicy(CoopPolicy):
     def evaluate_layout(self,cat,cont,valid,records):
         h=self.encode_tokens(cat,cont,valid);value=self.predict_values(h[:,1]).clone()
         keys,hidden=self._layout_context(h);device=h.device;b=len(records)
+        stage_idx,is_boss=self._layout_stage_boss(cat,cont)
+        tile_occ=torch.zeros((b,36,self.layout_width),dtype=keys.dtype,device=device)
         lengths=[len(r['choices']) for r in records]
         lp=torch.zeros(b,device=device);entropy=torch.zeros_like(lp)
+        ar=torch.arange(b,device=device)
         for step in range(max(lengths,default=0)):
             active=torch.tensor([step<n for n in lengths],device=device)
             fields={k:torch.tensor([int(r[k][step]) if step<lengths[i] else (STASH if k=='choices' else 0)
@@ -278,12 +352,14 @@ class TargetPolicy(CoopPolicy):
             mask=torch.zeros((b,145),dtype=torch.bool,device=device);mask[:,STASH]=True
             for i,r in enumerate(records):
                 if step<lengths[i]:mask[i]=r['masks'][step].to(device)
-            logits,unit=self._layout_logits(h,keys,hidden,fields['source'],fields['entity'],fields['kind'])
+            unit=self.layout_unit(h[ar,fields['source']]+self.entity_emb(fields['entity'])+self.layout_kind(fields['kind']))
+            geom_step=self.range_geom_table[stage_idx,is_boss,self.entity_range_idx[fields['entity']]]
+            logits=self._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
             logs=F.log_softmax(logits.float().masked_fill(~mask,-1e9),-1)
             selected=fields['choices']
             if not mask.gather(1,selected[:,None]).all():raise ValueError('Stored layout choice violates its rollout mask')
             lp=lp+logs.gather(1,selected[:,None]).squeeze(1)*active
             entropy=entropy-(logs*logs.exp()).sum(-1)*active
-            hidden=torch.where(active[:,None],self.layout_gru(unit+keys[torch.arange(b,device=device),selected],hidden),hidden)
+            hidden,tile_occ=self._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
         # Zero-choice layouts still have a valid value loss and exactly zero policy log probability.
         return dict(log_prob=lp,entropy=entropy/torch.tensor(lengths,device=device).clamp_min(1),value=value)
