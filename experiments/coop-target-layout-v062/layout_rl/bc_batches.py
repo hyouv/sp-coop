@@ -70,18 +70,21 @@ def evaluate_prepared(model,batch,*,compute_value=True):
             out['entropy']=out['type_ent']+out['band_ent']+.5*out['src_ent']+.15*out['tgt_ent']+.15*out['opt_ent']
         else:
             keys,hidden=model._layout_context(h);record=t['layout'];b=len(h);steps=len(record['active'])
+            stage_idx,is_boss=model._layout_stage_boss(cat.index_select(0,indices),cont.index_select(0,indices))
+            tile_occ=torch.zeros((b,36,model.layout_width),dtype=keys.dtype,device=h.device)
             lp=torch.zeros(b,device=h.device);entropy=torch.zeros_like(lp);step_lps=[]
             if steps:
-                index=torch.arange(b,device=h.device);scale=math.sqrt(model.layout_width)
+                index=torch.arange(b,device=h.device)
                 units=model.layout_unit(h[index[None,:],record['source']]+model.entity_emb(record['entity'])+model.layout_kind(record['kind']))
                 for step in range(steps):
                     active=record['active'][step];selected=record['choices'][step];unit=units[step]
-                    logits=torch.einsum('bd,bkd->bk',torch.tanh(unit+hidden),keys)/scale
+                    geom_step=model.range_geom_table[stage_idx,is_boss,model.entity_range_idx[record['entity'][step]]]
+                    logits=model._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
                     logs=F.log_softmax(logits.float().masked_fill(~record['masks'][step],-1e9),-1)
                     step_lp=logs.gather(1,selected[:,None]).squeeze(1)
                     lp=lp+step_lp*active;step_lps.append(step_lp)
                     entropy=entropy-(logs*logs.exp()).sum(-1)*active
-                    hidden=torch.where(active[:,None],model.layout_gru(unit+keys[index,selected],hidden),hidden)
+                    hidden,tile_occ=model._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
             out=dict(log_prob=lp,entropy=entropy/record['lengths'].clamp_min(1),value=value)
             out['full_entropy']=out['entropy']
             layout_steps=dict(indices=indices.to(h.device),

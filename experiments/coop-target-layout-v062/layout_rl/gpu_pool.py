@@ -115,10 +115,12 @@ class AsyncGPUPool(LayoutPool):
                         extra.update(zip(('a_type','a_src','a_tgt','a_opt'),action))
                         predicted[i]=( ('act',version,*action),extra,float(out['log_prob'][j]),float(out['value'][j]) )
                 elif layout_executor is not None and getattr(model,'cpu_layout_decode',True) and torch.device(device).type!='cpu':
-                    prepared_layout=model.prepare_layout_cpu(specs,encoded=encoded,device=device,bf16=bf16)
+                    bf=cont.index_select(0,ix)
+                    prepared_layout=model.prepare_layout_cpu(specs,encoded=encoded,cat=bc,cont=bf,device=device,bf16=bf16)
                     layout_task=(layout_executor.submit(model.decode_layout_cpu,specs,branch['samplers'],prepared_layout,temperature=temperature),indices)
                 else:
-                    out=model.act_layout(bc,None,None,specs,branch['samplers'],temperature=temperature,device=device,bf16=bf16,encoded=encoded)
+                    bf=cont.index_select(0,ix)
+                    out=model.act_layout(bc,bf,None,specs,branch['samplers'],temperature=temperature,device=device,bf16=bf16,encoded=encoded)
                     for j,i in enumerate(indices):
                         predicted[i]=( ('layout',version,out['plans'][j]),dict(layout=out['records'][j],a_type=-1),float(out['log_prob'][j]),float(out['value'][j]) )
         elapsed=time.perf_counter()-start
