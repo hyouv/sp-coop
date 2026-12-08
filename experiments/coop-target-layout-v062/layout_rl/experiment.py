@@ -138,17 +138,24 @@ def source_snapshot(output):
     return hashes
 
 def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=None,warm_restart=False):
+    from contextlib import nullcontext
+    from .dist_utils import (is_dist,get_rank,get_world_size,is_main_process,barrier,
+        broadcast_model,broadcast_bool,all_gather_object,all_reduce_scalar,merge_rollout_stats)
+    ddp=is_dist();rank=get_rank();world_size=get_world_size();is_main=is_main_process()
     provenance=source_check();output=Path(output).resolve();checkpoint=Path(checkpoint).resolve()
     if sum(bool(x) for x in (resume,fork,warm_restart))>1:raise ValueError('Resume, fork, and warm-restart are mutually exclusive')
     if warm_restart and cfg.get('critic_initialization')=='zero_output_after_bc':
         raise ValueError('Warm restart must preserve trained critic weights; remove critic_initialization=zero_output_after_bc')
     if resume:
         if checkpoint.parent!=output or not (output/'config.json').is_file():raise ValueError('Resume must use a checkpoint in the existing run')
-    else:output.mkdir(parents=True,exist_ok=False)
+    elif is_main:
+        output.mkdir(parents=True,exist_ok=False)
+    barrier()
     if warm_restart:
         model,optimizer,groups,payload=load(checkpoint,get_catalog(DATA),device,restore_rng=False,load_optimizer=False,optimizer_cfg=cfg)
     else:
         model,optimizer,groups,payload=load(checkpoint,get_catalog(DATA),device,restore_rng=True)
+    broadcast_model(model,src=0)
     oldcfg=payload['training_config']
     if warm_restart:
         if payload.get('config')!=cfg['model']:raise ValueError('Warm-restart model architecture differs from checkpoint')
@@ -198,49 +205,68 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
             previous_provenance=payload.get('provenance'),configuration_changes={k:dict(before=oldcfg.get(k),after=v) for k,v in cfg.items() if oldcfg.get(k)!=v})
         best=None
     if not (cfg.get('run_until_plateau') or cfg.get('continue_until_stopped')) and cfg['updates']<first and not evaluation_pending:raise ValueError('Requested final update is already complete')
-    if not resume:
-        provenance['source_snapshot']=source_snapshot(output)
-        shutil.copy2(checkpoint,output/'starting_checkpoint.pt')
-        shutil.copy2(checkpoint,output/'best.pt')
-    else:
-        stored=json.loads((output/'config.json').read_text(encoding='utf-8'))
-        for name,expected in stored['provenance']['source_snapshot'].items():
-            if digest(ROOT/name)!=expected:raise RuntimeError(f'Local source changed since run started: {name}')
-        provenance=stored['provenance']
-    if resume:
-        with (output/'config_history.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(json.loads((output/'config.json').read_text(encoding='utf-8')))+'\n')
-    atomic_json(output/'config.json',dict(training=cfg,pid=os.getpid(),host=socket.gethostname(),device=device,
-        python=os.sys.version,torch=torch.__version__,started_at=time.time(),checkpoint=str(checkpoint),provenance=provenance))
+    if is_main:
+        if not resume:
+            provenance['source_snapshot']=source_snapshot(output)
+            shutil.copy2(checkpoint,output/'starting_checkpoint.pt')
+            shutil.copy2(checkpoint,output/'best.pt')
+        else:
+            stored=json.loads((output/'config.json').read_text(encoding='utf-8'))
+            for name,expected in stored['provenance']['source_snapshot'].items():
+                if digest(ROOT/name)!=expected:raise RuntimeError(f'Local source changed since run started: {name}')
+            provenance=stored['provenance']
+        if resume:
+            with (output/'config_history.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(json.loads((output/'config.json').read_text(encoding='utf-8')))+'\n')
+        atomic_json(output/'config.json',dict(training=cfg,pid=os.getpid(),host=socket.gethostname(),device=device,world_size=world_size,
+            python=os.sys.version,torch=torch.__version__,started_at=time.time(),checkpoint=str(checkpoint),provenance=provenance))
+    barrier()
     def progress(data):
+        if not is_main:return
         data=dict(data,pid=os.getpid(),time=time.time());atomic_json(output/'status.json',data)
         with (output/'events.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(data)+'\n')
         emit(data)
     def result(data):
+        if not is_main:return
         with (output/'results.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(data)+'\n')
     def room_error(data):
-        with (output/'room_errors.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(dict(data,time=time.time()))+'\n')
-        emit(dict(event='room_skipped',worker=data['worker'],case=data['case'],
-            discarded_transitions=data['discarded_transitions'],training=data['training'],error=data['error'][-400:]))
+        err_file=output/('room_errors.jsonl' if is_main else f'room_errors_r{rank}.jsonl')
+        with err_file.open('a',encoding='utf-8') as f:f.write(json.dumps(dict(data,rank=rank,time=time.time()))+'\n')
+        if is_main:
+            emit(dict(event='room_skipped',worker=data['worker'],case=data['case'],
+                discarded_transitions=data['discarded_transitions'],training=data['training'],error=data['error'][-400:]))
     recovery=dict(skip_failed_rooms=True,error_callback=room_error) if cfg.get('skip_failed_rooms') else {}
     def evaluate(pool,number,policy=None):
         cases=[dict(mode=m,seed=cfg['eval_seed']+i,split='validation',update=number)
             for i in range(cfg['eval_episodes_per_mode']) for m in cfg['eval_modes']]
-        _,results,stats=pool.collect(model if policy is None else policy,cases,version=number,temperature=cfg['evaluation_temperature'],cap=cfg['prep_cap'],
-            training=False,bf16=cfg.get('evaluation_bf16',False),device=device,result_callback=result,progress_callback=lambda x:progress(dict(x,update=number,phase='validation')),**recovery)
+        local_cases=cases[rank::world_size] if ddp else cases
+        _,local_results,local_stats=pool.collect(model if policy is None else policy,local_cases,version=number,temperature=cfg['evaluation_temperature'],cap=cfg['prep_cap'],
+            training=False,bf16=cfg.get('evaluation_bf16',False),device=device,
+            result_callback=result if is_main else None,
+            progress_callback=(lambda x:progress(dict(x,update=number,phase='validation'))) if is_main else None,**recovery)
+        if ddp:
+            all_res=all_gather_object(local_results)
+            results=[r for shard in all_res for r in shard]
+            if is_main:
+                for shard in all_res[1:]:
+                    for r in shard:result(r)
+            stats=merge_rollout_stats(all_gather_object(local_stats))
+        else:
+            results,stats=local_results,local_stats
         stats.update(requested_by_mode={m:cfg['eval_episodes_per_mode'] for m in cfg['eval_modes']},update=number,precision='bf16' if cfg.get('evaluation_bf16',False) else 'float32',by_mode={m:dict(games=sum(r['mode']==m for r in results),
             wins=sum(r['victory'] for r in results if r['mode']==m),hidden_reached=sum(r['hidden_reached'] for r in results if r['mode']==m),
             hidden_cleared=sum(r['hidden_cleared'] for r in results if r['mode']==m)) for m in cfg['eval_modes']})
         if cfg.get('credit_assignment'):
             from .training_checks import result_diagnostics
             stats['diagnostics']=result_diagnostics(results,cfg)
-        atomic_json(output/f'validation_{number:04d}.json',stats);progress(dict(event='validation',**stats))
-        from .training_checks import format_validation_summary
-        with (output/'summary.log').open('a',encoding='utf-8') as f:f.write(format_validation_summary(stats,results)+'\n')
+        if is_main:
+            atomic_json(output/f'validation_{number:04d}.json',stats);progress(dict(event='validation',**stats))
+            from .training_checks import format_validation_summary
+            with (output/'summary.log').open('a',encoding='utf-8') as f:f.write(format_validation_summary(stats,results)+'\n')
         if not stats.get('selection_eligible',True):return (-1.,-1.,-1.) if repository_recipe else -1.
         if repository_recipe:
             return (stats['win_rate'],sum(r['hidden_cleared'] for r in results)/max(1,len(cases)),stats['avg_rounds'])
         return stats['win_rate']
-    progress(dict(phase='starting',first_update=first,initialization=cfg['initialization'],effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
+    progress(dict(phase='starting',first_update=first,initialization=cfg['initialization'],world_size=world_size,effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
     if cfg.get('engine_patch')=='pegasus-addition-v1':os.environ['ARK_ENGINE_PEGASUS_FIX']='1'
     else:os.environ.pop('ARK_ENGINE_PEGASUS_FIX',None)
     Pool=LayoutPool
@@ -250,22 +276,27 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     elif cfg.get('policy_backend')=='gpu_async':
         from .gpu_pool import AsyncGPUPool
         Pool=AsyncGPUPool
+    local_workers=max(1,cfg['workers']//world_size) if ddp else cfg['workers']
+    local_min_batch=min(local_workers,max(1,cfg['min_batch']//world_size)) if ddp else cfg['min_batch']
+    trace_dir=(output/'layout_actions') if is_main else (output/f'layout_actions_r{rank}')
     stopped_for_plateau=False;last_number=first-1
     try:
-        with Resources(output),Pool(cfg['workers'],team=True,min_batch=cfg['min_batch'],batch_ms=cfg['batch_ms'],trace_dir=output/'layout_actions') as pool:
+        with (Resources(output) if is_main else nullcontext()),Pool(local_workers,team=True,min_batch=local_min_batch,batch_ms=cfg['batch_ms'],trace_dir=trace_dir) as pool:
             if resume and reference_best is not None:
                 with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.startswith('cuda') else []):
                     reference,reference_optimizer,_,reference_payload=load(reference_best,get_catalog(DATA),device,restore_rng=False)
                     configure_performance(reference,cfg)
                 reference_hash=digest(reference_best)
                 best=evaluate(pool,reference_payload['extra']['update'],reference)
-                save(output/'best.pt',reference,reference_optimizer,cfg,reference_payload['extra']['update'],best,provenance=provenance)
-                atomic_json(output/'reference_recheck.json',dict(checkpoint=str(reference_best),previous_sha256=reference_hash,
-                    checkpoint_update=reference_payload['extra']['update'],win_rate=best,policy_backend=cfg.get('policy_backend')))
+                if is_main:
+                    save(output/'best.pt',reference,reference_optimizer,cfg,reference_payload['extra']['update'],best,provenance=provenance)
+                    atomic_json(output/'reference_recheck.json',dict(checkpoint=str(reference_best),previous_sha256=reference_hash,
+                        checkpoint_update=reference_payload['extra']['update'],win_rate=best,policy_backend=cfg.get('policy_backend')))
                 del reference,reference_optimizer,reference_payload
-                save(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
+                if is_main:save(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
             if fork:
-                best=evaluate(pool,first-1);save(output/'best.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
+                best=evaluate(pool,first-1)
+                if is_main:save(output/'best.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
                 if reference_best is not None:
                     # Model construction must not consume the resumed learner RNG stream.
                     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.startswith('cuda') else []):
@@ -276,15 +307,18 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                         score=tuple(reference_payload['extra']['best_score'])
                         progress(dict(event='reference_best_retained',reason='Recheck contained simulator errors; retaining previous complete score',score=score))
                     if score>best:
-                        best=score;save(output/'best.pt',reference,reference_optimizer,cfg,reference_payload['extra']['update'],best,
-                            provenance=dict(provenance,reference_best=dict(path=str(reference_best),sha256=digest(reference_best))))
+                        best=score
+                        if is_main:
+                            save(output/'best.pt',reference,reference_optimizer,cfg,reference_payload['extra']['update'],best,
+                                provenance=dict(provenance,reference_best=dict(path=str(reference_best),sha256=digest(reference_best))))
                     del reference,reference_optimizer,reference_payload
-                save(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
+                if is_main:save(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
             if evaluation_pending:
                 number=payload['extra']['update'];score=evaluate(pool,number)
                 if best is None or score>best:
-                    best=score;save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                    best=score
+                    if is_main:save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                if is_main:save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
             if first==1 and cfg['eval_initial'] and best is None:
                 baseline=None
                 if cfg.get('baseline_file'):
@@ -292,19 +326,22 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     baseline=reusable_baseline(cfg,checkpoint)
                 if baseline:
                     best=tuple(baseline['score'])
-                    atomic_json(output/'validation_0000.json',dict(baseline['stats'],reused_from=cfg['baseline_file']))
-                    progress(dict(event='baseline_reused',update=0,score=best,source=cfg['baseline_file']))
+                    if is_main:
+                        atomic_json(output/'validation_0000.json',dict(baseline['stats'],reused_from=cfg['baseline_file']))
+                        progress(dict(event='baseline_reused',update=0,score=best,source=cfg['baseline_file']))
                 else:best=evaluate(pool,0)
-                save(output/'best.pt',model,optimizer,cfg,0,best,provenance=provenance)
-                save(output/'last.pt',model,optimizer,cfg,0,best,provenance=provenance)
-            selection=plateau_status(output,cfg)
+                if is_main:
+                    save(output/'best.pt',model,optimizer,cfg,0,best,provenance=provenance)
+                    save(output/'last.pt',model,optimizer,cfg,0,best,provenance=provenance)
+            selection=plateau_status(output,cfg) if is_main else None
             if selection:
                 atomic_json(output/'selection-state.json',selection)
                 stopped_for_plateau=selection['stop']
+            stopped_for_plateau=broadcast_bool(stopped_for_plateau,src=0,device=device)
             numbers=count(first) if (cfg.get('run_until_plateau') or cfg.get('continue_until_stopped')) else range(first,cfg['updates']+1)
             for number in numbers:
                 if stopped_for_plateau:break
-                if (output/'stop.request').exists():
+                if broadcast_bool((output/'stop.request').exists() if is_main else False,src=0,device=device):
                     progress(dict(phase='stopped_at_update_boundary',update=number-1));return
                 update_cfg=cfg
                 if repository_recipe:
@@ -318,16 +355,26 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 rng=np.random.default_rng(cfg['seed']+number)
                 modes=rng.choice(cfg['train_modes'],size=cfg['episodes_per_update'],p=update_cfg['train_probabilities'])
                 cases=[dict(mode=str(m),seed=cfg['train_seed_base']+number*1000+i,split='train',update=number) for i,m in enumerate(modes)]
+                local_cases=cases[rank::world_size] if ddp else cases
                 progress(dict(phase='collecting',update=number,stage=update_cfg.get('stage','full'),
                     train_probabilities=update_cfg['train_probabilities'],
                     effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
-                if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats()
+                if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats(device)
                 def collection_progress(x):
                     if cfg.get('credit_assignment'):x=dict(x,**memory_check(cfg))
                     progress(dict(x,update=number,phase='collecting'))
-                episodes,room_results,rollout=pool.collect(model,cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,
-                    result_callback=result,progress_callback=collection_progress,**recovery)
-                if repository_recipe:reweight_rooms(episodes,room_results,cfg)
+                episodes,local_results,local_rollout=pool.collect(model,local_cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,
+                    result_callback=result if is_main else None,progress_callback=collection_progress if is_main else None,**recovery)
+                if repository_recipe:reweight_rooms(episodes,local_results,cfg)
+                if ddp:
+                    all_res=all_gather_object(local_results)
+                    room_results=[r for shard in all_res for r in shard]
+                    if is_main:
+                        for shard in all_res[1:]:
+                            for r in shard:result(r)
+                    rollout=merge_rollout_stats(all_gather_object(local_rollout))
+                else:
+                    room_results,rollout=local_results,local_rollout
                 collection_memory=memory_check(cfg) if cfg.get('credit_assignment') else None
                 if cfg.get('credit_assignment'):rollout['diagnostics']=result_diagnostics(room_results,cfg)
                 rollout['by_mode']={m:dict(games=sum(r.get('mode')==m for r in room_results),
@@ -341,34 +388,41 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     changes=parameter_changes(model,before_parameters)
                     if update_cfg.get('critic_only') and any(changes[k]!=0 for k in ('actor','adapter','layout')):raise RuntimeError('Policy parameters changed during critic-only warmup')
                     if not update_cfg.get('critic_only') and (metrics['grad_actor']<=0 or changes['actor']==0):raise RuntimeError('No actor learning detected in an early full update')
-                    metrics['early_checks']=dict(parameter_sample_max_delta=changes,critic_after=critic_check(model,episodes,update_cfg,device),
-                        collection_memory=collection_memory,after_update_memory=memory_check(cfg))
+                    if is_main:
+                        metrics['early_checks']=dict(parameter_sample_max_delta=changes,critic_after=critic_check(model,episodes,update_cfg,device),
+                            collection_memory=collection_memory,after_update_memory=memory_check(cfg))
                 del episodes
-                metrics.update(update=number,optimizer_seconds=time.perf_counter()-start,rollout=rollout,
-                    peak_cuda_gb=torch.cuda.max_memory_allocated()/2**30 if device.startswith('cuda') else 0)
-                with (output/'updates.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(metrics)+'\n')
-                from .training_checks import format_update_summary
-                with (output/'summary.log').open('a',encoding='utf-8') as f:f.write(format_update_summary(metrics,room_results)+'\n')
-                progress(dict(event='update',phase='updated',**metrics))
-                if (output/'last.pt').exists():shutil.copy2(output/'last.pt',output/'previous_update.pt')
+                opt_sec=all_reduce_scalar(time.perf_counter()-start,'max',device) if ddp else (time.perf_counter()-start)
+                peak_gb=all_reduce_scalar(torch.cuda.max_memory_allocated(device)/2**30 if device.startswith('cuda') else 0.,'max',device)
+                metrics.update(update=number,optimizer_seconds=opt_sec,rollout=rollout,peak_cuda_gb=peak_gb)
                 needs_eval=number%cfg['eval_every']==0 or number in cfg.get('early_eval_updates',[]) or (not cfg.get('run_until_plateau') and number==cfg['updates'])
-                save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance,evaluation_pending=needs_eval)
+                if is_main:
+                    with (output/'updates.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(metrics)+'\n')
+                    from .training_checks import format_update_summary
+                    with (output/'summary.log').open('a',encoding='utf-8') as f:f.write(format_update_summary(metrics,room_results)+'\n')
+                    progress(dict(event='update',phase='updated',**metrics))
+                    if (output/'last.pt').exists():shutil.copy2(output/'last.pt',output/'previous_update.pt')
+                    save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance,evaluation_pending=needs_eval)
                 if needs_eval:
                     score=evaluate(pool,number)
                     if best is None or score>best:
-                        best=score;save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                    save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                    save(output/f'update_{number:04d}.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                    selection=plateau_status(output,cfg)
-                    if selection:
-                        atomic_json(output/'selection-state.json',selection);stopped_for_plateau=selection['stop']
-                        progress(dict(event='selection',phase='evaluated',update=number,**selection))
+                        best=score
+                        if is_main:save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                    if is_main:
+                        save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        save(output/f'update_{number:04d}.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        selection=plateau_status(output,cfg)
+                        if selection:
+                            atomic_json(output/'selection-state.json',selection);stopped_for_plateau=selection['stop']
+                            progress(dict(event='selection',phase='evaluated',update=number,**selection))
+                    stopped_for_plateau=broadcast_bool(stopped_for_plateau,src=0,device=device)
                 last_number=number
         progress(dict(phase='completed_plateau' if stopped_for_plateau else 'completed_paused',update=last_number,best_score=best))
     except BaseException as e:
         progress(dict(phase='failed_paused',error=repr(e),resume_from='last completed checkpoint only'));raise
 
 def main():
+    from .dist_utils import init_distributed,destroy_distributed
     parser=argparse.ArgumentParser()
     parser.add_argument('command',choices=['prepare','train'])
     parser.add_argument('--config',type=Path)
@@ -388,6 +442,11 @@ def main():
     validate_config(cfg);configure(cfg['seed'])
     if args.device.startswith('cuda') and not torch.cuda.is_available():raise RuntimeError('CUDA unavailable')
     if args.command=='prepare':prepare(cfg,args.output,args.device)
-    else:train(cfg,args.output,args.checkpoint,args.device,args.resume,args.fork_from_checkpoint,args.reference_best,warm_restart=args.warm_restart)
+    else:
+        _,_,_,resolved_device=init_distributed(args.device)
+        try:
+            train(cfg,args.output,args.checkpoint,resolved_device,args.resume,args.fork_from_checkpoint,args.reference_best,warm_restart=args.warm_restart)
+        finally:
+            destroy_distributed()
 
 if __name__=='__main__':main()

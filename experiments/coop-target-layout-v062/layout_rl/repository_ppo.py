@@ -88,7 +88,81 @@ def advantages(episodes,cfg):
         flat.extend(ep);advs.extend(ea);returns.extend(er)
     if not flat:raise ValueError('No complete trajectories')
     adv=torch.tensor(advs,dtype=torch.float32)
-    if len(adv)>1:
+    from .dist_utils import is_dist
+    if is_dist():
+        import torch.distributed as dist
+        dist_dev=torch.device(f'cuda:{torch.cuda.current_device()}') if (dist.get_backend()=='nccl' and torch.cuda.is_available()) else torch.device('cpu')
+        if cfg.get('adv_norm_mode','global')=='per_mode':
+            mode_list=list(dict.fromkeys(list(cfg.get('train_modes') or [])+['default']))
+            keys=[(m,o) for m in mode_list for o in (False,True)]
+            key_to_idx={k:idx for idx,k in enumerate(keys)}
+            strata={idx:[] for idx in range(len(keys))}
+            for i,r in enumerate(flat):
+                k=(r.get('mode','default'),r['a_type'] in OPENING)
+                if k not in key_to_idx:
+                    k=('default',r['a_type'] in OPENING)
+                strata[key_to_idx[k]].append(i)
+            stats=torch.zeros((len(keys),3),dtype=torch.float64,device=dist_dev)
+            for idx,idxs in strata.items():
+                if idxs:
+                    g=adv[idxs].double()
+                    stats[idx,0]=len(idxs);stats[idx,1]=g.sum();stats[idx,2]=(g*g).sum()
+            dist.all_reduce(stats,op=dist.ReduceOp.SUM)
+            stats_cpu=stats.cpu()
+            leftovers={False:[],True:[]}
+            for idx,(_,is_open) in enumerate(keys):
+                cnt=float(stats_cpu[idx,0])
+                idxs=strata[idx]
+                if cnt>=2:
+                    if idxs:
+                        mean=float(stats_cpu[idx,1])/cnt
+                        var=max(0.0,(float(stats_cpu[idx,2])-cnt*mean*mean)/max(1.0,cnt-1.0))
+                        std=math.sqrt(var)
+                        g=adv[idxs]
+                        adv[idxs]=(g-mean)/(std+1e-8) if std>1e-6 else g-mean
+                else:
+                    leftovers[is_open].extend(idxs)
+            lo_stats=torch.zeros((2,3),dtype=torch.float64,device=dist_dev)
+            for oi,is_open in enumerate((False,True)):
+                idxs=leftovers[is_open]
+                if idxs:
+                    g=adv[idxs].double()
+                    lo_stats[oi,0]=len(idxs);lo_stats[oi,1]=g.sum();lo_stats[oi,2]=(g*g).sum()
+            dist.all_reduce(lo_stats,op=dist.ReduceOp.SUM)
+            lo_cpu=lo_stats.cpu()
+            for oi,is_open in enumerate((False,True)):
+                cnt=float(lo_cpu[oi,0]);idxs=leftovers[is_open]
+                if not idxs:continue
+                if cnt>=2:
+                    mean=float(lo_cpu[oi,1])/cnt
+                    var=max(0.0,(float(lo_cpu[oi,2])-cnt*mean*mean)/max(1.0,cnt-1.0))
+                    std=math.sqrt(var)
+                    g=adv[idxs]
+                    adv[idxs]=(g-mean)/(std+1e-8) if std>1e-6 else g-mean
+                elif cnt==1:
+                    adv[idxs]=0.0
+        else:
+            opening=torch.tensor([r['a_type'] in OPENING for r in flat])
+            stats=torch.zeros((2,3),dtype=torch.float64,device=dist_dev)
+            for oi,m in enumerate((opening,~opening)):
+                if m.any():
+                    g=adv[m].double()
+                    stats[oi,0]=int(m.sum());stats[oi,1]=g.sum();stats[oi,2]=(g*g).sum()
+            dist.all_reduce(stats,op=dist.ReduceOp.SUM)
+            s_cpu=stats.cpu()
+            if float(s_cpu[0,0])>=2 and float(s_cpu[1,0])>=2:
+                for oi,m in enumerate((opening,~opening)):
+                    if not m.any():continue
+                    cnt=float(s_cpu[oi,0]);mean=float(s_cpu[oi,1])/cnt
+                    std=math.sqrt(max(0.0,(float(s_cpu[oi,2])-cnt*mean*mean)/max(1.0,cnt-1.0)))
+                    g=adv[m];adv[m]=(g-mean)/(std+1e-8) if std>1e-6 else g-mean
+            else:
+                cnt=float(s_cpu[:,0].sum())
+                if cnt>=2:
+                    mean=float(s_cpu[:,1].sum())/cnt
+                    std=math.sqrt(max(0.0,(float(s_cpu[:,2].sum())-cnt*mean*mean)/max(1.0,cnt-1.0)))
+                    adv=(adv-mean)/(std+1e-8) if std>1e-6 else adv-mean
+    elif len(adv)>1:
         def _norm_mask(mask):
             group=adv[mask];std=group.std()
             adv[mask]=(group-group.mean())/(std+1e-8) if std>1e-6 else group-group.mean()
@@ -316,7 +390,10 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
 
 def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
     from .bc_batches import prepare_batch,evaluate_prepared,CudaBatchPrefetch
+    from .dist_utils import is_dist,get_world_size,all_reduce_scalar,all_reduce_grads
     from stronghold_rl.model import amp_autocast
+    import torch.distributed as dist
+    ddp=is_dist();world_size=get_world_size()
     flat,adv,returns=advantages(episodes,cfg)
     # Unbounded inventories must never be truncated to fit the selected batch.
     # Lower only the accumulation chunk when a rollout contains longer views.
@@ -326,7 +403,9 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
             if 'raw_observation' in row:return len(row['raw_observation'][0])//5
             if 'packed_observation' in row:return row['packed_observation'][0]//5
             return len(row['cat_ids'])//5
-        longest=max(view_tokens(r) for r in flat);micro=cfg['microbatch']
+        longest=max(view_tokens(r) for r in flat)
+        if ddp:longest=int(all_reduce_scalar(longest,'max',device))
+        micro=cfg['microbatch']
         budget=micro*reference_tokens**2
         while micro>1 and micro*longest**2>budget:micro//=2
         cfg=dict(cfg,microbatch=micro)
@@ -343,15 +422,19 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
     adv_device=adv.to(device);returns_device=returns.to(device)
     refs_device=refs.to(device) if refs is not None else None
     value_bins=getattr(model,'value_bins',None)
+    local_mb=max(cfg['microbatch'],cfg['minibatch']//world_size) if ddp else cfg['minibatch']
+    if ddp and local_mb%cfg['microbatch']:
+        local_mb=max(cfg['microbatch'],(local_mb//cfg['microbatch'])*cfg['microbatch'])
+    epoch_n=int(all_reduce_scalar(len(flat),'min',device)) if ddp else len(flat)
     for epoch in range(cfg['epochs']):
-        order=torch.randperm(len(flat));order_device=order.to(device)
+        order=torch.randperm(len(flat))[:epoch_n];order_device=order.to(device)
         epoch_metrics=[];branch_sums={};branch_clips={};branch_counts={}
         # Logical minibatches are divisible by microbatch, so continuous prefetch
         # preserves their boundaries, including the final short logical batch.
         prefetch=CudaBatchPrefetch(prepared,order,cfg['microbatch'],device,stream) if stream else None
         with prefetch if prefetch else nullcontext():
-            for start in range(0,len(flat),cfg['minibatch']):
-                idx=order[start:start+cfg['minibatch']];n=len(idx);rows=[flat[int(i)] for i in idx]
+            for start in range(0,epoch_n,local_mb):
+                idx=order[start:start+local_mb];n=len(idx);rows=[flat[int(i)] for i in idx]
                 nstrat=sum(strategic(r) for r in rows)
                 nopen=sum(r['a_type'] in OPENING for r in rows)
                 sums=torch.zeros(len(metric_keys),dtype=torch.float64,device=device)
@@ -384,6 +467,10 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
                         items=dict(loss=loss,**info)
                         sums+=torch.stack([items[k].detach().mean() for k in metric_keys]).double()*weight
                         del loss,out,info,batch
+                    if ddp:
+                        all_reduce_grads(model,device)
+                        dist.all_reduce(sums,op=dist.ReduceOp.SUM);sums.div_(world_size)
+                        f_int=finite.to(torch.int32);dist.all_reduce(f_int,op=dist.ReduceOp.MIN);finite=f_int.bool()
                     norms=[]
                     for name in group_names:
                         grads=[p.grad.detach().norm() for p in groups[name] if p.grad is not None]
@@ -402,27 +489,65 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
                 metrics.append(record);epoch_metrics.append(record)
         avg_kl=float(np.mean([x['kl'] for x in epoch_metrics]))
         exceeded=not cfg.get('critic_only') and avg_kl>cfg['target_kl']
-        kinds=list(branch_counts)
-        branch_values=torch.stack([v for k in kinds for v in (branch_sums[k],branch_clips[k])]).cpu().tolist()
-        epoch_stats.append(dict(epoch=epoch+1,samples=len(flat),minibatches=len(epoch_metrics),kl=avg_kl,
-            branch_kl={k:branch_values[2*i]/branch_counts[k] for i,k in enumerate(kinds)},branch_counts=branch_counts,
-            branch_clip_fraction={k:branch_values[2*i+1]/branch_counts[k] for i,k in enumerate(kinds)},threshold_exceeded=exceeded,
-            stop_before_next_epoch=exceeded and epoch+1<cfg['epochs']))
+        kinds=('economy','layout') if ddp else list(branch_counts)
+        if ddp:
+            b_vec=torch.tensor([
+                float(branch_sums.get(k,0.0)) if not isinstance(branch_sums.get(k,0.0),torch.Tensor) else float(branch_sums[k].item())
+                for k in kinds
+            ]+[
+                float(branch_clips.get(k,0.0)) if not isinstance(branch_clips.get(k,0.0),torch.Tensor) else float(branch_clips[k].item())
+                for k in kinds
+            ]+[float(branch_counts.get(k,0)) for k in kinds],dtype=torch.float64,device=device)
+            dist.all_reduce(b_vec,op=dist.ReduceOp.SUM)
+            bv=b_vec.cpu().tolist();nk=len(kinds)
+            g_counts={k:int(bv[2*nk+i]) for i,k in enumerate(kinds) if int(bv[2*nk+i])>0}
+            g_kl={k:bv[i]/g_counts[k] for i,k in enumerate(kinds) if k in g_counts}
+            g_clip={k:bv[nk+i]/g_counts[k] for i,k in enumerate(kinds) if k in g_counts}
+            epoch_stats.append(dict(epoch=epoch+1,samples=epoch_n*world_size,minibatches=len(epoch_metrics),kl=avg_kl,
+                branch_kl=g_kl,branch_counts=g_counts,branch_clip_fraction=g_clip,threshold_exceeded=exceeded,
+                stop_before_next_epoch=exceeded and epoch+1<cfg['epochs']))
+        else:
+            branch_values=torch.stack([v for k in kinds for v in (branch_sums[k],branch_clips[k])]).cpu().tolist()
+            epoch_stats.append(dict(epoch=epoch+1,samples=len(flat),minibatches=len(epoch_metrics),kl=avg_kl,
+                branch_kl={k:branch_values[2*i]/branch_counts[k] for i,k in enumerate(kinds)},branch_counts=branch_counts,
+                branch_clip_fraction={k:branch_values[2*i+1]/branch_counts[k] for i,k in enumerate(kinds)},threshold_exceeded=exceeded,
+                stop_before_next_epoch=exceeded and epoch+1<cfg['epochs']))
         if exceeded:break
     optimizer.zero_grad(set_to_none=True)
     summary={k:float(np.mean([m[k] for m in metrics])) for k in metrics[0]}
-    variance=returns.var(unbiased=False);oldvalues=torch.tensor([float(r['value']) for r in flat])
+    oldvalues=torch.tensor([float(r['value']) for r in flat])
+    if ddp:
+        # Exact global critic stats across all ranks.
+        diff=returns.double()-oldvalues.double()
+        c_vec=torch.tensor([float(len(flat)),float(oldvalues.double().sum()),float(returns.double().sum()),
+            float((returns.double()**2).sum()),float((diff**2).sum()),float(diff.sum()),
+            float(sum(r['kind']=='economy' for r in flat)),float(sum(r['kind']=='layout' for r in flat))],
+            dtype=torch.float64,device=device)
+        dist.all_reduce(c_vec,op=dist.ReduceOp.SUM)
+        n_tot,ov_sum,ret_sum,ret_sq,diff_sq,diff_sum,econ_tot,lay_tot=c_vec.cpu().tolist()
+        ret_mean=ret_sum/max(1.0,n_tot);ret_var=max(0.0,ret_sq/max(1.0,n_tot)-ret_mean*ret_mean)
+        diff_mean=diff_sum/max(1.0,n_tot);diff_var=max(0.0,diff_sq/max(1.0,n_tot)-diff_mean*diff_mean)
+        c_pred_mean=ov_sum/max(1.0,n_tot);c_tgt_mean=ret_mean;c_tgt_std=math.sqrt(ret_var)
+        c_mse=diff_sq/max(1.0,n_tot);ev=(1.0-diff_var/ret_var) if ret_var>1e-8 else None
+        total_trans=int(n_tot);econ_n=int(econ_tot);lay_n=int(lay_tot)
+        samples_proc=epoch_n*world_size*len(epoch_stats)
+    else:
+        variance=returns.var(unbiased=False)
+        c_pred_mean=float(oldvalues.mean());c_tgt_mean=float(returns.mean());c_tgt_std=float(returns.std(unbiased=False))
+        c_mse=float((returns-oldvalues).square().mean());ev=float(1-(returns-oldvalues).var(unbiased=False)/variance) if variance>1e-8 else None
+        total_trans=len(flat);econ_n=sum(r['kind']=='economy' for r in flat);lay_n=sum(r['kind']=='layout' for r in flat)
+        samples_proc=len(flat)*len(epoch_stats)
     summary.update(stage='critic' if cfg.get('critic_only') else 'full',ppo_recipe=RECIPE,
-        credit_assignment=cfg.get('credit_assignment','room'),critic_prediction_mean=float(oldvalues.mean()),
-        critic_target_mean=float(returns.mean()),critic_target_std=float(returns.std(unbiased=False)),
-        critic_mse_before=float((returns-oldvalues).square().mean()),
+        credit_assignment=cfg.get('credit_assignment','room'),critic_prediction_mean=c_pred_mean,
+        critic_target_mean=c_tgt_mean,critic_target_std=c_tgt_std,
+        critic_mse_before=c_mse,
         effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups},
         effective_entropy_coefficient=cfg['entropy_coefficient'],effective_strategic_entropy_coefficient=cfg['strategic_entropy_coefficient'],
         effective_reference_coefficient=0. if cfg.get('critic_only') else cfg['reference_coefficient'],
         effective_train_probabilities=list(cfg['train_probabilities']),
-        transitions=len(flat),economy_actions=sum(r['kind']=='economy' for r in flat),layout_actions=sum(r['kind']=='layout' for r in flat),
+        transitions=total_trans,economy_actions=econ_n,layout_actions=lay_n,
         optimizer_steps=len(metrics),logical_minibatch=cfg['minibatch'],microbatch=cfg['microbatch'],
-        epochs_completed=len(epoch_stats),epochs_planned=cfg['epochs'],samples_processed=len(flat)*len(epoch_stats),data_passes=len(epoch_stats),
+        epochs_completed=len(epoch_stats),epochs_planned=cfg['epochs'],samples_processed=samples_proc,data_passes=len(epoch_stats),
         epoch_statistics=epoch_stats,early_stop=epoch_stats[-1]['stop_before_next_epoch'],target_kl=cfg['target_kl'],kl_stop_mode='epoch',
-        explained_variance=float(1-(returns-oldvalues).var(unbiased=False)/variance) if variance>1e-8 else None)
+        explained_variance=ev)
     return summary
