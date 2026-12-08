@@ -110,7 +110,7 @@
     "float32_matmul_precision": "highest",
     "vectorized_embeddings": true,
     "cpu_layout_decode": true,
-    "compile_encoder": true,
+    "compile_encoder": false,
     "reference_tokens_per_view": 133
   },
   "layout_ppo_mode": "per_operator",
