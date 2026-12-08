@@ -209,6 +209,37 @@ class RepositoryMathChecks(unittest.TestCase):
             by_mode=dict(mode_multi_normal=dict(wins=14,games=16),mode_multi_hard=dict(wins=2,games=16))),rooms)
         self.assertIn('VAL u006',vline);self.assertIn('normal:14/16 hard:2/16',vline);self.assertIn('L5=50.0% L6=25.0%',vline)
 
+    def test_hard_win_policy_weight_upweights_policy_only(self):
+        cfg=json.loads((ROOT/'config/ppo-coop-seat-bc10-stage2-local-reward.json').read_text(encoding='utf-8'))
+        cfg.update(hard_win_policy_weight=4.0,hard_boss_policy_weight=1.5)
+        validate_config(cfg)
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,hard_win_policy_weight=0.5))
+        def make_ep():
+            return [dict(kind='economy',phase='PREP',seat=0,progress=13,timeouts=0,repeat_states=0,
+                timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0],
+                team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.],done=True,value=0.,a_type=0,old_log_prob=0.)]
+        ep_hw,ep_hb,ep_hl,ep_nw=make_ep(),make_ep(),make_ep(),make_ep()
+        res=[
+            dict(mode='mode_multi_hard',rounds_passed=14,timeouts=0,repeat_states=0,timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0],team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.],boss_damage_ratio=1.0,victory=True,hidden_cleared=False),
+            dict(mode='mode_multi_hard',rounds_passed=13,timeouts=0,repeat_states=0,timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0],team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.],boss_damage_ratio=0.6,victory=False,hidden_cleared=False),
+            dict(mode='mode_multi_hard',rounds_passed=10,timeouts=0,repeat_states=0,timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0],team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.],boss_damage_ratio=0.0,victory=False,hidden_cleared=False),
+            dict(mode='mode_multi_normal',rounds_passed=14,timeouts=0,repeat_states=0,timeouts_by_seat=[0,0,0,0],repeat_states_by_seat=[0,0,0,0],team_lp_loss_fraction=0.,seat_lp_loss_fractions=[0.,0.,0.,0.],boss_damage_ratio=1.0,victory=True,hidden_cleared=False),
+        ]
+        repo.reweight_rooms([ep_hw,ep_hb,ep_hl,ep_nw],res,cfg)
+        self.assertEqual(ep_hw[0]['policy_weight'],4.0)
+        self.assertEqual(ep_hb[0]['policy_weight'],1.5)
+        self.assertEqual(ep_hl[0]['policy_weight'],1.0)
+        self.assertEqual(ep_nw[0]['policy_weight'],1.0)
+        lp=torch.tensor([0.1],requires_grad=True)
+        v=torch.tensor([0.5],requires_grad=True)
+        out=dict(log_prob=lp,value=v,entropy=torch.tensor([0.0]),full_entropy=torch.tensor([0.0]))
+        base_cfg=dict(cfg,critic_only=False,reference_coefficient=0.0,value_coefficient=0.5,entropy_coefficient=0.0,strategic_entropy_coefficient=0.0)
+        loss1,info1=repo.objective(out,[ep_nw[0]],torch.tensor([1.0]),torch.tensor([0.0]),base_cfg,None,1,0)
+        loss4,info4=repo.objective(out,[ep_hw[0]],torch.tensor([1.0]),torch.tensor([0.0]),base_cfg,None,1,0)
+        self.assertAlmostEqual(float(info4['policy'].item()),4.0*float(info1['policy'].item()),places=6)
+        self.assertAlmostEqual(float(info4['value'].item()),float(info1['value'].item()),places=6)
+
 
 class RepositoryLearningChecks(unittest.TestCase):
     @classmethod

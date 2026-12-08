@@ -116,9 +116,15 @@ def reweight_rooms(episodes,results,cfg):
     l5_coef=float(rw.get('shop_level_5',0.))
     l6_coef=float(rw.get('shop_level_6',0.))
     use_shop_level=l5_coef>0. or l6_coef>0.
+    hard_win_w=float(cfg.get('hard_win_policy_weight',1.))
+    hard_boss_w=float(cfg.get('hard_boss_policy_weight',1.))
     for ep,result in zip(episodes,results):
         if not ep or not ep[-1]['done']:raise ValueError('Incomplete room')
         boss_dmg_ratio=max(0.,min(1.,float(result.get('boss_damage_ratio') or 0.)))
+        is_hard_mode=result.get('mode') in ('mode_multi_hard','mode_multi_abyss')
+        if is_hard_mode and result.get('victory'):ep_pol_w=hard_win_w
+        elif is_hard_mode and int(result.get('rounds_passed',0))>=13 and boss_dmg_ratio>=0.5:ep_pol_w=hard_boss_w
+        else:ep_pol_w=1.
         for i,tr in enumerate(ep):
             final=i==len(ep)-1
             nxt=result if final else ep[i+1]
@@ -172,7 +178,7 @@ def reweight_rooms(episodes,results,cfg):
                     terminal=shared_components['terminal'],hidden=shared_components['hidden'])
                 tr.update(reward=shared_reward+sum(seat_rewards)/4,reward_components=components,
                     shared_reward=shared_reward,seat_rewards=seat_rewards,seat_reward_components=seat_components,
-                    round_end=delta>0,discount=rw['round_discount']**delta)
+                    policy_weight=ep_pol_w,round_end=delta>0,discount=rw['round_discount']**delta)
             else:
                 shop_r=0.
                 if use_shop_level and 'max_shop_levels_by_seat' in tr and 'max_shop_levels_by_seat' in nxt:
@@ -188,7 +194,7 @@ def reweight_rooms(episodes,results,cfg):
                     shop_level=shop_r,boss_damage=boss_r,
                     terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
                     hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
-                tr.update(reward=sum(components.values()),reward_components=components,round_end=delta>0,
+                tr.update(reward=sum(components.values()),reward_components=components,policy_weight=ep_pol_w,round_end=delta>0,
                     discount=rw['round_discount']**delta if credit_mode else rw['round_discount'] if delta else 1.)
 
 
@@ -244,7 +250,8 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,check_
         row_pol=row_pol.clone();row_pol[idx]=lay_pol
         kl=kl.clone();kl[idx]=lay_kl
         clipped=clipped.clone();clipped[idx]=lay_clip
-    policy=row_pol.mean()
+    pol_weights=torch.tensor([float(r.get('policy_weight',1.)) for r in rows],device=device,dtype=row_pol.dtype)
+    policy=(row_pol*pol_weights).mean()
     anchor=.5*(out['log_prob']-ref).square().mean() if ref is not None else value.new_zeros(())
     if cfg.get('critic_only'):
         loss=value;policy=policy.detach()*0;anchor=anchor.detach()*0;kl=kl.detach()*0;clipped=clipped*0
