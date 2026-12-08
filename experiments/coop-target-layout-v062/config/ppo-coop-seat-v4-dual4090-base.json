@@ -19,7 +19,7 @@
   "run_until_plateau": false,
   "epochs": 3,
   "minibatch": 2048,
-  "microbatch": 1024,
+  "microbatch": 512,
   "prepared_ppo": true,
   "learning_rates": {
     "actor": 2.5e-05,
