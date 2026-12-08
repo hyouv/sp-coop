@@ -26,10 +26,24 @@ def inspect_raw(path):
     if terminal['examples']['unsupported']:raise ValueError(f"Unencodable teacher actions: {terminal['examples']['unsupported']}")
     return terminal
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--dataset',type=Path,required=True);p.add_argument('--workers',type=int,default=24);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--dataset',type=Path,required=True);p.add_argument('--workers',type=int,default=24)
+    p.add_argument('--mode-mix',choices=['default','v4'],default='default');p.add_argument('--rehearsal-hard',type=int,default=0)
+    a=p.parse_args()
     d=a.dataset.resolve();d.mkdir(parents=True,exist_ok=True)
     for name in ('raw','logs'): (d/name).mkdir(exist_ok=True)
-    cases=[dict(mode='mode_multi_hard' if i%5==4 else 'mode_multi_normal',seed=420000000+i) for i in range(600)]
+    if a.mode_mix=='v4':
+        cases=[]
+        for i in range(600):
+            if i%2==0:mode='mode_multi_normal';reh=0
+            elif (i//2)%10<7:mode='mode_multi_hard';reh=a.rehearsal_hard
+            else:mode='mode_multi_abyss';reh=a.rehearsal_hard
+            cases.append(dict(mode=mode,seed=420100000+i,rehearsal=reh))
+        mode_counts={'mode_multi_normal':sum(1 for c in cases if c['mode']=='mode_multi_normal'),
+                     'mode_multi_hard':sum(1 for c in cases if c['mode']=='mode_multi_hard'),
+                     'mode_multi_abyss':sum(1 for c in cases if c['mode']=='mode_multi_abyss')}
+    else:
+        cases=[dict(mode='mode_multi_hard' if i%5==4 else 'mode_multi_normal',seed=420000000+i) for i in range(600)]
+        mode_counts={'mode_multi_normal':480,'mode_multi_hard':120}
     quarantine=json.loads((d/'quarantined-cases.json').read_text(encoding='utf-8')) if (d/'quarantined-cases.json').exists() else []
     for excluded in quarantine:
         matches=[c for c in cases if c['mode']==excluded['mode'] and c['seed']==excluded['seed']]
@@ -37,8 +51,8 @@ def main():
         matches[0]['seed']=int(excluded['replacement_seed'])
     if len({(c['mode'],c['seed']) for c in cases})!=600:raise ValueError('Duplicate replacement seed')
     sources=[ROOT/'src/teacher_examples.mjs',ROOT/'src/teacher_context.mjs',ROOT/'src/inventory_view.mjs',ROOT/'src/bindings.mjs',ROOT/'src/layout_session.mjs',ROOT/'src/executor.mjs',ENGINE/'server/match/bot.js',ENGINE/'server/match/botBondGroups.js']
-    manifest=dict(schema='bot-layout-dataset/1',rooms=600,seats=4,modes={'mode_multi_normal':480,'mode_multi_hard':120},
-        workers=a.workers,teacher='pinned-original-bot.js',bot_rehearsal=0,turn_order='serial',cases=cases,
+    manifest=dict(schema='bot-layout-dataset/1',rooms=600,seats=4,modes=mode_counts,
+        workers=a.workers,teacher='pinned-original-bot.js',bot_rehearsal=a.rehearsal_hard,turn_order='serial',cases=cases,
         source_sha256={str(x):sha(x) for x in sources})
     if quarantine:manifest['quarantined_cases']=quarantine
     if (d/'manifest.json').exists():
@@ -60,9 +74,11 @@ def main():
         else:pending.append(c)
     def job(c):
         name=f"{c['mode']}_{c['seed']}";started=time.time()
+        cmd=[os.environ.get('STRONGHOLD_NODE','node'),str(ROOT/'src/teacher_examples.mjs'),str(d/'raw'),c['mode'],str(c['seed'])]
+        if c.get('rehearsal',0)>0:cmd.append(str(c['rehearsal']))
         with (d/'logs'/f'{name}.stdout').open('w',encoding='utf-8') as out,(d/'logs'/f'{name}.stderr').open('w',encoding='utf-8') as err:
             kw=dict(creationflags=subprocess.CREATE_NO_WINDOW) if hasattr(subprocess,'CREATE_NO_WINDOW') else {}
-            proc=subprocess.Popen([os.environ.get('STRONGHOLD_NODE','node'),str(ROOT/'src/teacher_examples.mjs'),str(d/'raw'),c['mode'],str(c['seed'])],cwd=ROOT,stdout=out,stderr=err,**kw)
+            proc=subprocess.Popen(cmd,cwd=ROOT,stdout=out,stderr=err,**kw)
             atomic(d/'logs'/f'{name}.process.json',dict(pid=proc.pid,started=started,case=c))
             rc=proc.wait()
         if rc:raise RuntimeError(f'Teacher failed: {name}; exit={rc}; see logs/{name}.stderr')

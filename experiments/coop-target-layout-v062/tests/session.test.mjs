@@ -103,3 +103,21 @@ test('compact mode emits cactions wire tuples omitting full actions while preser
   assert.equal('actions' in f,false);
   assert.ok(!f.cactions.some(a=>a[0]===6||a[0]===19));
 });
+
+test('layoutSpec orders operators by golden, tier, item count, then UID',t=>{
+  const s=new LayoutSession({headless:false});t.after(()=>s.dispose());
+  let f=s.reset(81000001,'mode_multi_hard',0,true);
+  for(let i=0;f.phase!=='PREP'&&i<80;i++)f=s.step({decision_id:f.decision_id,policy_version:0,action_key:0});
+  const p=s.match.order[f.seat];
+  const low=p.newPiece('chess','chess_char_1_19_a');p.stow(low);
+  const high=p.newPiece('chess','chess_char_4_22_a');p.stow(high);
+  const gold=p.newPiece('chess','chess_char_1_19_a');gold.golden=true;p.stow(gold);
+  const idx=s.frame.actions.findIndex(a=>a.t==='g.ready');
+  const macro=s.step({decision_id:s.frame.decision_id,policy_version:0,action_key:idx});
+  const uids=macro.layout_spec.operators.map(o=>o.uid);
+  assert.ok(uids.indexOf(gold.uid)<uids.indexOf(high.uid));
+  assert.ok(uids.indexOf(high.uid)<uids.indexOf(low.uid));
+  for(const g of macro.layout_spec.summons){
+    assert.equal(macro.layout_spec.operators[g.ownerIndex].uid,g.ownerUid);
+  }
+});

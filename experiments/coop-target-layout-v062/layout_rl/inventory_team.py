@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from .inventory_codec import _fill_features_numpy, CONT_DIM, VALUE_CLS_IDX
+from .inventory_codec import _fill_features_numpy, compute_team_pool_context, CONT_DIM, VALUE_CLS_IDX
 from .inventory_policy import StrongholdPolicyNet, PolicyConfig, inventory_positions
 from .distributional import VALUE_BINS, VALUE_MIN, VALUE_MAX, expected_value
 
@@ -38,7 +38,8 @@ def encode_team_into(frame,catalog,cat,cont,valid,prep,*,own_encoded=None):
             np.copyto(valid[0],own_encoded[2])
         else:
             mock={'phase':frame['phase'],'pub':frame['pub'],'own':own,'detail':detail_by_seat.get(s)}
-            _fill_features_numpy(mock,catalog,cat[rel],cont[rel],valid[rel],prep[s])
+            team_ctx=compute_team_pool_context(frame,catalog,for_seat=s)
+            _fill_features_numpy(mock,catalog,cat[rel],cont[rel],valid[rel],prep[s],team_ctx=team_ctx)
         # Token 1 is a dedicated public relationship/status token in the small encoders.
         f=cont[rel,1];f[:]=0
         f[:12]=[1.,float(p['alive']),float(p.get('ready',False)),

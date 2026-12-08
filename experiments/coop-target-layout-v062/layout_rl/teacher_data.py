@@ -49,7 +49,8 @@ def target_record(spec,target,catalog):
 
 def convert(path):
     catalog=get_catalog(DATA);records=[];prep=[0]*4;last_round=-1;summary=None;header=None
-    initial_lp={};round_lp={}
+    initial_lp={};prev_lp={};round_lp={}
+    cum_seat_loss=[0.,0.,0.,0.];cum_team_loss=0.
     with gzip.open(path,'rt',encoding='utf-8') as f:
         for line in f:
             raw=json.loads(line)
@@ -59,15 +60,25 @@ def convert(path):
                 continue
             if raw.get('terminal'):summary=raw;continue
             frame=raw['frame'];seat=frame['seat'];rnd=int(frame['pub'].get('round') or 0)
-            for p in frame['pub'].get('players') or ():
-                ps=int(p['seat']);lp=max(0.,float(p.get('lp') or 0.))
+            players={int(p['seat']):max(0.,float(p.get('lp') or 0.)) for p in frame['pub'].get('players') or ()}
+            for ps,lp in players.items():
                 if lp>0 and ps not in initial_lp:initial_lp[ps]=lp
                 if (ps,rnd) not in round_lp:round_lp[(ps,rnd)]=lp
+            if last_round>=0 and rnd>last_round:
+                td=0.
+                for ps,lp in players.items():
+                    if ps in initial_lp:
+                        dl=max(0.,prev_lp.get(ps,lp)-lp)/initial_lp[ps]
+                        if 0<=ps<4:cum_seat_loss[ps]+=dl
+                        td+=dl
+                cum_team_loss+=td/4.
             if rnd!=last_round:prep=[0]*4;last_round=rnd
+            prev_lp=players
             enc=encode_frame(frame,catalog,prep_steps=prep[seat])
             (cat,cont,valid),_=encode_observation(frame,catalog,prep,raw['kind']=='layout')
             row=dict(kind=raw['kind'],cat_ids=torch.from_numpy(cat),cont_feats=torch.from_numpy(cont),valid_mask=torch.from_numpy(valid),
-                     round=rnd,phase=frame['phase'],seat=seat,nontrivial=bool(raw.get('nontrivial')))
+                     round=rnd,phase=frame['phase'],seat=seat,nontrivial=bool(raw.get('nontrivial')),
+                     _cum_seat=list(cum_seat_loss),_cum_team=cum_team_loss)
             if row['kind']=='layout':
                 row['layout']=target_record(raw['spec'],raw['target'],catalog)
             else:
@@ -80,13 +91,13 @@ def convert(path):
     if not summary or summary.get('modeId')!=header['modeId'] or summary['seed']!=header['seed']:raise ValueError('Incomplete or mismatched teacher room')
     if summary['examples']['unsupported']:raise ValueError(f"Unsupported teacher actions: {summary['examples']['unsupported']}")
     if len(records)!=summary['examples']['economy']+summary['examples']['layout']:raise ValueError('Teacher record count mismatch')
-    # Same complete-room rewards and round discount as PPO; no bootstrapped values.
+    # Per-seat returns aligned with v2 reward scale; outcome-weighted bc_weight.
     aux_victory=1.0 if summary['victory'] else 0.0
     aux_rounds=min(14.0,float(summary['roundsPassed']))/14.0
     raw_boss=summary.get('bossDmgRatio')
     aux_boss_dmg=max(0.0,min(1.0,float(raw_boss))) if raw_boss is not None else (1.0 if summary['victory'] else 0.0)
     seat_rounds={s:sorted(r for (ps,r) in round_lp if ps==s) for s in range(4)}
-    next_lp_loss={}
+    next_lp_map={}
     for s,rnds in seat_rounds.items():
         init=max(1.0,float(initial_lp.get(s,30.0)))
         for idx_r,r in enumerate(rnds):
@@ -96,18 +107,48 @@ def convert(path):
                 loss=max(0.0,cur-nxt)/init
             else:
                 loss=0.0 if summary['victory'] else min(1.0,cur/init)
-            next_lp_loss[(s,r)]=max(0.0,min(1.0,loss))
-    ret=0.
-    for i in range(len(records)-1,-1,-1):
-        row=records[i];progress=max(0,min(14,row['round']-1))
-        end=i==len(records)-1
-        next_progress=min(14,summary['roundsPassed']) if end else max(0,min(14,records[i+1]['round']-1))
-        delta=max(0,next_progress-progress)
-        reward=(-.0002 if row['phase']=='PREP' else 0.)+.03*delta
-        if end:reward+=(1.5 if summary['victory'] else -1.5)+.25*summary['hidden_cleared']
-        ret=reward+.97**delta*ret;row['returns']=ret
-        row['aux_victory']=aux_victory;row['aux_rounds']=aux_rounds
-        row['aux_boss_dmg']=aux_boss_dmg;row['aux_next_lp_loss']=next_lp_loss.get((row['seat'],row['round']),0.0)
+            next_lp_map[(s,r)]=max(0.0,min(1.0,loss))
+    term_seat_loss=list(cum_seat_loss)
+    term_team_loss=cum_team_loss
+    if not summary['victory']:
+        td=0.
+        for ps,lp in prev_lp.items():
+            if ps in initial_lp and lp>0:
+                dl=lp/initial_lp[ps]
+                if 0<=ps<4:term_seat_loss[ps]+=dl
+                td+=dl
+        term_team_loss+=td/4.
+    mode_id=header['modeId']
+    if mode_id in ('mode_multi_hard','mode_multi_abyss'):
+        bc_weight=2.5 if summary['victory'] else (1.25 if summary['roundsPassed']>=13 else (0.75 if summary['roundsPassed']>=11 else 0.25))
+    else:
+        bc_weight=1.0 if summary['victory'] else 0.35
+    by_seat={s:[] for s in range(4)}
+    for idx_r,row in enumerate(records):by_seat[row['seat']].append(idx_r)
+    for s,idxs in by_seat.items():
+        ret=0.
+        for j in range(len(idxs)-1,-1,-1):
+            cur_i=idxs[j];row=records[cur_i];end=j==len(idxs)-1
+            prev_prog=max(0,min(14,row['round']-1))
+            if end:
+                next_prog=min(14,summary['roundsPassed'])
+                nxt_seat=term_seat_loss[s];nxt_team=term_team_loss
+            else:
+                nxt=records[idxs[j+1]]
+                next_prog=max(0,min(14,nxt['round']-1))
+                nxt_seat=nxt['_cum_seat'][s];nxt_team=nxt['_cum_team']
+            delta=max(0,next_prog-prev_prog)
+            prog_r=sum(0.10 if r>=7 else 0.04 for r in range(prev_prog+1,next_prog+1))
+            prep_r=-0.0005 if row['phase']=='PREP' else 0.
+            dl_own=max(0.,nxt_seat-row['_cum_seat'][s]);dl_team=max(0.,nxt_team-row['_cum_team'])
+            lp_r=-0.15*(0.5*dl_own+0.5*dl_team)
+            term_r=((1.5 if summary['victory'] else -1.5)+0.6*aux_boss_dmg+0.5*summary['hidden_cleared']) if end else 0.
+            ret=(prep_r+prog_r+lp_r+term_r)+(0.97**delta)*ret
+            row['returns']=ret;row['bc_weight']=bc_weight
+            row['aux_victory']=aux_victory;row['aux_rounds']=aux_rounds
+            row['aux_boss_dmg']=aux_boss_dmg;row['aux_next_lp_loss']=next_lp_map.get((s,row['round']),0.0)
+    for row in records:
+        row.pop('_cum_seat',None);row.pop('_cum_team',None)
     return records,summary
 
 def write_shard(source,dest):

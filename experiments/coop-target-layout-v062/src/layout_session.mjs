@@ -58,16 +58,19 @@ export function layoutSpec(match,ps) {
   for(const [key,p] of ps.board)if(p.kind==='chess') {
     const [r,c]=parseKey(key);
     operators.push({uid:p.uid,id:p.id,source:12+(r-9)*9+c-2,area:'board',
+      _golden:p.golden?1:0,_tier:p.tier||ps.gd.chess(p.id)?.tier||0,_items:(p.items||[]).length,
       tiles:cells.map(([rr,cc])=>Number(ps._legal(p,rr,cc)))});
   }
   for(let idx=0;idx<ps.hand.length;idx++) {
     const p=ps.hand[idx];
     if(p?.kind==='chess') {
       operators.push({uid:p.uid,id:p.id,source:48+idx,area:'hand',
+        _golden:p.golden?1:0,_tier:p.tier||ps.gd.chess(p.id)?.tier||0,_items:(p.items||[]).length,
         tiles:cells.map(([rr,cc])=>Number(ps._legal(p,rr,cc)))});
     }
   }
-  operators.sort((a,b)=>a.uid-b.uid);
+  operators.sort((a,b)=>(b._golden-a._golden)||(b._tier-a._tier)||(b._items-a._items)||(a.uid-b.uid));
+  for(const o of operators){delete o._golden;delete o._tier;delete o._items;}
   const groups=new Map();
   for(const [area, pieces] of [['board',[...ps.board.values()]],['hand',ps.hand],['temp',ps.temp]]) {
     for(const p of pieces)if(p?.kind==='token'&&operators.some(o=>o.uid===p.ownerUid)) {

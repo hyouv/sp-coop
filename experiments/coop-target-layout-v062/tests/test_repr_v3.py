@@ -115,6 +115,45 @@ class ReprV3Tests(unittest.TestCase):
             ev = model.evaluate_layout(cat[:1], cont[:1], valid[:1], out_cpu['records'])
         self.assertAlmostEqual(float(out_cpu['log_prob'][0]), float(ev['log_prob'][0]), places=4)
 
+    def test_team_pool_context_and_weighted_bc_objective(self):
+        from layout_rl.inventory_codec import compute_team_pool_context, encode_frame_into, SHOP_OFFSET, BOND_OFFSET, MATCH_STAGE_IDX
+        chess_id = next(k for k, m in self.catalog.chess_meta.items() if m.bond_indices and m.tier == 1)
+        cm = self.catalog.chess_meta[chess_id]
+        core_bid = self.catalog.bond_ids[cm.bond_indices[0]]
+        empty_own = {'lp': 25, 'alive': True, 'funds': 10, 'deployCap': 8, 'shop': {'level': 1, 'maxLevel': 6, 'slots': []}, 'board': [], 'hand': [], 'temp': [], 'bonds': [], 'nextEnemies': []}
+        mate_own = dict(empty_own, board=[{'uid': 10, 'kind': 'chess', 'id': chess_id, 'row': 9, 'col': 2, 'dir': 'RIGHT', 'golden': True, 'count': 1}],
+                        bonds=[{'bondId': core_bid, 'active': True, 'count': 4, 'tier': 1, 'layers': 600, 'thresholds': [3, 6]}])
+        self_own = dict(empty_own, shop={'level': 1, 'maxLevel': 6, 'slots': [{'id': chess_id, 'kind': 'chess', 'sold': False, 'price': 2}]},
+                        bonds=[{'bondId': core_bid, 'active': False, 'count': 1, 'tier': 0, 'layers': 650, 'thresholds': [3, 6]}])
+        frame = {
+            'seat': 0, 'phase': 'PREP',
+            'pub': {'round': 5, 'lastRound': 14, 'bossRound': 14, 'hiddenRound': 15, 'modeId': 'mode_multi_normal', 'difficulty': 'NORMAL', 'stageId': next(iter(self.catalog.stage_to_idx)), 'teamLp': 100, 'players': [{'seat': i, 'lp': 25, 'alive': True, 'playerId': f'p{i}'} for i in range(4)]},
+            'own': self_own,
+            'team': [{'seat': 0, 'own': self_own}, {'seat': 1, 'own': mate_own}, {'seat': 2, 'own': empty_own}, {'seat': 3, 'own': empty_own}],
+            'cactions': [[0]],
+        }
+        ctx = compute_team_pool_context(frame, self.catalog)
+        self.assertEqual(ctx['mate_base_copies'][cm.base_idx], cm.upgrade_num)
+        self.assertEqual(ctx['team_total_layers'], 600)
+        cat_np = np.zeros((121, 12), np.int32); cont_np = np.zeros((121, 36), np.float32); valid_np = np.zeros(121, bool)
+        encode_frame_into(frame, self.catalog, cat_np, cont_np, valid_np, team_ctx=ctx)
+        self.assertGreater(cont_np[SHOP_OFFSET, 20], 0.0)
+        self.assertLess(cont_np[SHOP_OFFSET, 21], 1.0)
+        self.assertGreater(cont_np[MATCH_STAGE_IDX, 28], 0.0)
+        self.assertGreater(cont_np[BOND_OFFSET + cm.bond_indices[0], 12], 0.0)
+
+        out = {'log_prob': torch.tensor([-2.0, -4.0], requires_grad=True), 'value': torch.tensor([0.0, 0.0])}
+        batch = {
+            'reductions': {'economy': {'indices': torch.tensor([0, 1]), 'scale': torch.tensor([1.0, 1.0])}},
+            'returns': torch.tensor([0.0, 0.0]),
+            'bc_weight': torch.tensor([1.0, 3.0]),
+            'has_aux': False,
+        }
+        loss, parts = prepared_objective(out, batch)
+        expected_nll = (2.0 * 1.0 + 4.0 * 3.0) / 4.0
+        self.assertAlmostEqual(float(parts['economy_nll']), expected_nll, places=5)
+        self.assertTrue(torch.isfinite(loss))
+
 
 if __name__ == '__main__':
     unittest.main()
