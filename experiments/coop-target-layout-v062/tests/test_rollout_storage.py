@@ -33,7 +33,7 @@ class RolloutStorageChecks(unittest.TestCase):
     def test_variable_inventory_roundtrip_preserves_exact_float_bits(self):
         for n in (605, 760, 1505):
             cat=torch.randint(0, 32000, (n,12), dtype=torch.int16)
-            cont=torch.randn(n,28);cont[0,0]=-0.;cont[0,1]=1.23456789e-30
+            cont=torch.randn(n,36);cont[0,0]=-0.;cont[0,1]=1.23456789e-30
             valid=torch.rand(n)>.5
             packed=pack_rollout_observation(cat,cont,valid)
             actual=unpack_rollout_observation(packed)
@@ -69,7 +69,7 @@ class RolloutStorageChecks(unittest.TestCase):
         assert_tree(self,a.state_dict(),b.state_dict())
 
     def test_corrupt_length_is_rejected(self):
-        packed=pack_rollout_observation(torch.zeros(605,12),torch.zeros(605,28),torch.ones(605,dtype=torch.bool))
+        packed=pack_rollout_observation(torch.zeros(605,12),torch.zeros(605,36),torch.ones(605,dtype=torch.bool))
         with self.assertRaises(ValueError):unpack_rollout_observation((610,packed[1]))
 
 

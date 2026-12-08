@@ -19,7 +19,7 @@ class RecoveryChecks(unittest.TestCase):
         pool.workers=2;pool.min_batch=2;pool.batch_ms=0
         pool.copy_stream=None;pool.inference_stream=None
         pool.conns=[];threads=[];errors=[]
-        raw=(np.zeros((5,12),np.int32),np.zeros((5,28),np.float32),np.ones(5,bool))
+        raw=(np.zeros((5,12),np.int32),np.zeros((5,36),np.float32),np.ones(5,bool))
         def actor(conn,slot):
             try:
                 while True:

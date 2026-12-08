@@ -17,7 +17,7 @@ class PerformanceChecks(unittest.TestCase):
         arena=RolloutArena(chunk_bytes=100000)
         rows=[];expected=[]
         for n in (605,665,1505,605):
-            source=(torch.randint(0,32000,(n,12),dtype=torch.int16),torch.randn(n,28),torch.rand(n)>.5)
+            source=(torch.randint(0,32000,(n,12),dtype=torch.int16),torch.randn(n,36),torch.rand(n)>.5)
             source[1][0,0]=-0.;source[1][0,1]=1.23456789e-30
             expected.append([x.numpy().tobytes() for x in source])
             rows.append({'raw_observation':arena.append(*source)})
@@ -122,7 +122,7 @@ class PerformanceChecks(unittest.TestCase):
         enc=f.model.team_encoder.cpu().train()
         cat=torch.randint(0,5,(2,4,121,12),dtype=torch.long)
         cat[:,:,:,2:8]=torch.randint(0,4,(2,4,121,6))
-        cont=torch.randn(2,4,121,28)
+        cont=torch.randn(2,4,121,36)
         valid=torch.ones(2,4,121,dtype=torch.bool);valid[:,:,95:]=False
         enc.vectorized_embeddings=False;enc.zero_grad(set_to_none=True)
         p0,u0=enc(cat,cont,valid);(p0.sum()+u0.sum()).backward()
@@ -207,7 +207,7 @@ class PerformanceChecks(unittest.TestCase):
         keys_before=list(model.state_dict().keys())
         self.assertFalse(any('_orig_mod.' in k for k in keys_before))
         c4=torch.randint(0,5,(4,605,12),dtype=torch.int16,device='cuda')
-        f4=torch.randn(4,605,28,device='cuda')
+        f4=torch.randn(4,605,36,device='cuda')
         v4=torch.ones(4,605,dtype=torch.bool,device='cuda');v4[:,450:]=False
 
         model.train()
@@ -234,7 +234,7 @@ class PerformanceChecks(unittest.TestCase):
         self.assertGreaterEqual(torch._dynamo.config.cache_size_limit,32)
         # Verify dynamic batch size B=8, compute_value=False, and eager fallbacks (B=1, n=122)
         c8=torch.randint(0,5,(8,605,12),dtype=torch.int16,device='cuda')
-        f8=torch.randn(8,605,28,device='cuda')
+        f8=torch.randn(8,605,36,device='cuda')
         v8=torch.ones(8,605,dtype=torch.bool,device='cuda')
         model.eval()
         with torch.inference_mode(),torch.amp.autocast('cuda',dtype=torch.bfloat16):
@@ -246,7 +246,7 @@ class PerformanceChecks(unittest.TestCase):
             self.assertEqual(h1.shape,(1,121,model.cfg.d_model))
             self.assertEqual(v1_pred.shape,(1,))
             c122=torch.randint(0,5,(4,5*122,12),dtype=torch.int16,device='cuda')
-            f122=torch.randn(4,5*122,28,device='cuda')
+            f122=torch.randn(4,5*122,36,device='cuda')
             v122=torch.ones(4,5*122,dtype=torch.bool,device='cuda')
             h122=model.encode_tokens(c122,f122,v122,compute_value=True)
             v122_pred=model.predict_values(h122[:,1])
@@ -260,7 +260,7 @@ class PerformanceChecks(unittest.TestCase):
         f,_,_=repository.RepositoryLearningChecks().fixture()
         model=f.model.cuda()
         c4=torch.randint(0,5,(4,605,12),dtype=torch.int16,device='cuda')
-        f4=torch.randn(4,605,28,device='cuda')
+        f4=torch.randn(4,605,36,device='cuda')
         v4=torch.ones(4,605,dtype=torch.bool,device='cuda');v4[:,450:]=False
         configure_performance(model,{'performance':{'vectorized_embeddings':True,'compile_encoder':True}})
         model.train()
@@ -274,8 +274,8 @@ class PerformanceChecks(unittest.TestCase):
         self.assertIsNone(params['encoder.layers.0.self_attn.in_proj_weight'].grad)
         self.assertIsNone(params['seg_emb.weight'].grad)
         self.assertIsNone(params['team_encoder.cont.0.weight'].grad)
-        self.assertIsNotNone(params['critic_head.3.weight'].grad)
-        self.assertGreater(float(params['critic_head.3.weight'].grad.abs().max()),0.)
+        self.assertIsNotNone(params['critic_head.2.weight'].grad)
+        self.assertGreater(float(params['critic_head.2.weight'].grad.abs().max()),0.)
         before_enc=model._compiled_encoder
         model.configure_trainable('full')
         rebuilt_enc=model._compiled_encoder
@@ -287,7 +287,7 @@ class PerformanceChecks(unittest.TestCase):
             hf=model.encode_tokens(c4,f4,v4,compute_value=True)
             vf=model.predict_values(hf[:,1])
         (hf.sum()+vf.sum()).backward()
-        for k in ('encoder.layers.0.self_attn.in_proj_weight','seg_emb.weight','team_encoder.cont.0.weight','team_out.weight','critic_head.3.weight'):
+        for k in ('encoder.layers.0.self_attn.in_proj_weight','seg_emb.weight','team_encoder.cont.0.weight','team_out.weight','critic_head.2.weight'):
             self.assertIsNotNone(params[k].grad,k)
             self.assertGreater(float(params[k].grad.abs().max()),0.,k)
         gc=torch.cat([p.grad.detach().float().cpu().reshape(-1) for p in model.parameters() if p.requires_grad and p.grad is not None])
@@ -306,7 +306,7 @@ class PerformanceChecks(unittest.TestCase):
         f,_,_=repository.RepositoryLearningChecks().fixture()
         model=f.model.cuda().train()
         c122=torch.randint(0,5,(4,5*122,12),dtype=torch.int16,device='cuda')
-        f122=torch.randn(4,5*122,28,device='cuda')
+        f122=torch.randn(4,5*122,36,device='cuda')
         v122=torch.ones(4,5*122,dtype=torch.bool,device='cuda');v122[:,500:]=False
 
         configure_performance(model,{'performance':{'vectorized_embeddings':True,'compile_encoder':False}})
@@ -331,7 +331,7 @@ class PerformanceChecks(unittest.TestCase):
 
         # Overflow beyond 133 falls back cleanly to eager
         c135=torch.randint(0,5,(4,5*135,12),dtype=torch.int16,device='cuda')
-        f135=torch.randn(4,5*135,28,device='cuda')
+        f135=torch.randn(4,5*135,36,device='cuda')
         v135=torch.ones(4,5*135,dtype=torch.bool,device='cuda')
         model.eval()
         with torch.inference_mode(),torch.amp.autocast('cuda',dtype=torch.bfloat16):
@@ -343,7 +343,7 @@ class PerformanceChecks(unittest.TestCase):
         import numpy as np
         from layout_rl.observation import pack_observations
         arena=RolloutArena(chunk_bytes=100000)
-        np_obs=[(np.random.randint(0,100,(605,12),dtype=np.int32),np.random.randn(605,28).astype(np.float32),np.random.rand(605)>.5) for _ in range(4)]
+        np_obs=[(np.random.randint(0,100,(605,12),dtype=np.int32),np.random.randn(605,36).astype(np.float32),np.random.rand(605)>.5) for _ in range(4)]
         arena_obs=[arena.append(*o) for o in np_obs]
         for obs_list in (np_obs,arena_obs):
             fast=pack_observations(obs_list)
@@ -459,7 +459,7 @@ class PerformanceChecks(unittest.TestCase):
         batch0_started=threading.Event()
         batch1_queued=threading.Event()
         prepare_calls=0
-        raw=(np.zeros((5,12),np.int32),np.zeros((5,28),np.float32),np.ones(5,bool))
+        raw=(np.zeros((5,12),np.int32),np.zeros((5,36),np.float32),np.ones(5,bool))
 
         def actor(conn,slot):
             try:
@@ -537,7 +537,7 @@ class PerformanceChecks(unittest.TestCase):
         sleep_calls=0
         sent_tail=0
         sent_lock=threading.Lock()
-        raw=(np.zeros((5,12),np.int32),np.zeros((5,28),np.float32),np.ones(5,bool))
+        raw=(np.zeros((5,12),np.int32),np.zeros((5,36),np.float32),np.ones(5,bool))
 
         def actor(conn,slot):
             nonlocal sent_tail
