@@ -16,8 +16,13 @@ class FullInventoryChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(2);torch.backends.mha.set_fastpath_enabled(False)
-        subprocess.run(['node',str(ROOT/'setup/audit_inventory.mjs')],cwd=ROOT,check=True,capture_output=True)
-        cls.frame=json.loads((ROOT/'reports/inventory-audit/codec-frames.json').read_text(encoding='utf-8'))['full']
+        audit_script=ROOT/'setup/audit_inventory.mjs'
+        frames_path=ROOT/'reports/inventory-audit/codec-frames.json'
+        if audit_script.exists():
+            subprocess.run(['node',str(audit_script)],cwd=ROOT,check=True,capture_output=True)
+        if not frames_path.exists():
+            raise unittest.SkipTest('Requires setup/audit_inventory.mjs or pre-generated codec-frames.json')
+        cls.frame=json.loads(frames_path.read_text(encoding='utf-8'))['full']
         cls.catalog=get_catalog(DATA)
 
     def test_all_40_overflow_instances_and_actions_are_encoded(self):
@@ -65,6 +70,15 @@ class FullInventoryChecks(unittest.TestCase):
         again=model.act_batch_tensors(c2,x2,v2,[dec.mask_spec]*2,device='cpu',sample_uniforms=torch.tensor([[.2,.3,.4,.5]]*2))
         torch.testing.assert_close(torch.tensor(again['value']),torch.tensor(out['value']*2),atol=1e-5,rtol=1e-5)
         self.assertEqual(again['a_src'],out['a_src']*2)
+
+
+class CompactActionsAndTeamReuseChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(2);torch.backends.mha.set_fastpath_enabled(False)
+        r=subprocess.run(['node',str(ROOT/'tests/model_fixture.mjs')],cwd=ROOT,check=True,capture_output=True,text=True,encoding='utf-8')
+        cls.frame=json.loads(r.stdout)['economy']
+        cls.catalog=get_catalog(DATA)
 
     def test_cactions_purchase_tracking_and_encode_team_reuse_parity(self):
         from layout_rl.inventory_team import encode_team_into

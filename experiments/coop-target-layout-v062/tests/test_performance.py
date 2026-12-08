@@ -111,9 +111,9 @@ class PerformanceChecks(unittest.TestCase):
 
     def test_cpu_layout_gru_cache_refreshes_after_weight_update(self):
         f,_,_=repository.RepositoryLearningChecks().fixture()
-        before=tuple(t.clone() for t in f.model._cpu_layout_gru_weights())
+        before=tuple(t.clone() for t in f.model._cpu_layout_weights())
         with torch.no_grad():f.model.layout_gru.weight_ih.add_(0.25)
-        after=f.model._cpu_layout_gru_weights()
+        after=f.model._cpu_layout_weights()
         torch.testing.assert_close(after[0],before[0]+0.25,rtol=1e-6,atol=1e-6)
 
 
