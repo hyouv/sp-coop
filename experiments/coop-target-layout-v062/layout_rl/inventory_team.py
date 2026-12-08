@@ -145,7 +145,6 @@ class CoopPolicy(StrongholdPolicyNet):
         self.register_buffer('public_token_mask',visible,persistent=False)
         self._team_value=None
         self._team_value_logits=None
-        self._aux_raw=None
         self._compiled_encoder=None
         self._compile_config=None
 
@@ -201,36 +200,33 @@ class CoopPolicy(StrongholdPolicyNet):
 
         team_value=None
         team_value_logits=None
-        aux_raw=None
         if compute_value:
             cp,_=self.critic_encoder(tc,tf,tv)
             own_v=self.critic_own_proj(h[:,VALUE_CLS_IDX])
             team_v=self.critic_team_proj(cp)
             team_value_logits=self.critic_head(torch.cat((own_v,team_v),dim=-1)).float()
             team_value=expected_value(team_value_logits,self.value_bins)
-            aux_raw=self.aux_head(h[:,VALUE_CLS_IDX]).float()
-        return h,team_value,team_value_logits,aux_raw
+        return h,team_value,team_value_logits
 
     def encode_tokens(self,cat_ids,cont_feats,valid_mask,*,compute_value=True):
         if cat_ids.shape[1]%5 or cat_ids.shape[1]<605:raise ValueError('Expected five inventory view blocks')
         n=cat_ids.shape[1]//5
         if self._compiled_encoder is not None and cat_ids.is_cuda and cat_ids.shape[0]>=2:
             if n==121:
-                h,team_value,team_value_logits,aux_raw=self._compiled_encoder(cat_ids,cont_feats,valid_mask,compute_value)
+                h,team_value,team_value_logits=self._compiled_encoder(cat_ids,cont_feats,valid_mask,compute_value)
             elif n<=133:
                 pad=133-n;b=cat_ids.shape[0]
                 p_cat=nn.functional.pad(cat_ids.reshape(b,5,n,12),(0,0,0,pad)).reshape(b,5*133,12)
                 p_cont=nn.functional.pad(cont_feats.reshape(b,5,n,CONT_DIM),(0,0,0,pad)).reshape(b,5*133,CONT_DIM)
                 p_valid=nn.functional.pad(valid_mask.reshape(b,5,n),(0,pad),value=False).reshape(b,5*133)
-                h,team_value,team_value_logits,aux_raw=self._compiled_encoder(p_cat,p_cont,p_valid,compute_value)
+                h,team_value,team_value_logits=self._compiled_encoder(p_cat,p_cont,p_valid,compute_value)
                 h=h[:,:n]
             else:
-                h,team_value,team_value_logits,aux_raw=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
+                h,team_value,team_value_logits=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
         else:
-            h,team_value,team_value_logits,aux_raw=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
+            h,team_value,team_value_logits=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
         self._team_value=team_value
         self._team_value_logits=team_value_logits
-        self._aux_raw=aux_raw
         return h
 
     def predict_values(self,g_val):
@@ -241,9 +237,8 @@ class CoopPolicy(StrongholdPolicyNet):
         if self._team_value_logits is None:raise RuntimeError('Critic logits require compute_value=True')
         return self._team_value_logits
 
-    def predict_aux(self):
-        if self._aux_raw is None:raise RuntimeError('Auxiliary predictions require compute_value=True')
-        return self._aux_raw
+    def predict_aux(self,g_val):
+        return self.aux_head(g_val).float()
 
     def configure_trainable(self,stage):
         changed=False

@@ -125,10 +125,10 @@ class TargetPolicy(CoopPolicy):
             if isinstance(m,nn.MultiheadAttention):m._reset_parameters()
             elif isinstance(m,(nn.Linear,nn.Embedding,nn.LayerNorm,nn.GRUCell)):m.reset_parameters()
         nn.init.normal_(self.layout_stash,std=.02)
-        nn.init.zeros_(self.critic_head[-1].weight);nn.init.zeros_(self.critic_head[-1].bias)
-        nn.init.zeros_(self.team_mid_out.weight);nn.init.zeros_(self.team_mid_out.bias)
-        nn.init.zeros_(self.team_out.weight);nn.init.zeros_(self.team_out.bias)
-        nn.init.zeros_(self.layout_occ_proj.weight);nn.init.zeros_(self.layout_occ_proj.bias)
+        nn.init.normal_(self.critic_head[-1].weight,std=.01);nn.init.zeros_(self.critic_head[-1].bias)
+        nn.init.normal_(self.team_mid_out.weight,std=.02);nn.init.zeros_(self.team_mid_out.bias)
+        nn.init.normal_(self.team_out.weight,std=.02);nn.init.zeros_(self.team_out.bias)
+        nn.init.normal_(self.layout_occ_proj.weight,std=.02);nn.init.zeros_(self.layout_occ_proj.bias)
         self.configure_trainable('full')
 
     def _layout_stage_boss(self,cat,cont):

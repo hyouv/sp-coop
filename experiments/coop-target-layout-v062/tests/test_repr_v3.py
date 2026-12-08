@@ -76,7 +76,7 @@ class ReprV3Tests(unittest.TestCase):
         model.zero_grad(set_to_none=True)
         h = model.encode_tokens(cat, cont, valid, compute_value=True)
         v_logits = model.predict_value_logits()
-        aux_raw = model.predict_aux()
+        aux_raw = model.predict_aux(h[:, 1])
         loss = two_hot_loss(v_logits, torch.tensor([1.0, -0.5]), model.value_bins) + 0.25 * auxiliary_loss(
             aux_raw,
             {'aux_victory': torch.tensor([1., 0.]), 'aux_rounds': torch.tensor([1., 0.5]),
