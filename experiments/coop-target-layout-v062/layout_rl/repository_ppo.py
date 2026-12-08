@@ -57,7 +57,10 @@ def schedule(cfg,number):
     warmup=cfg['critic_warmup_updates'];step=max(0,number-warmup-1)
     span=cfg['schedule_total_updates']-warmup
     progress=min(1.,step/max(1,span-1))
-    actor=cfg['actor_lr_end']+.5*(cfg['learning_rates']['actor']-cfg['actor_lr_end'])*(1+math.cos(math.pi*progress))
+    base_actor=cfg['learning_rates']['actor']
+    adapter_mult=cfg['learning_rates'].get('adapter',base_actor)/base_actor
+    layout_mult=cfg['learning_rates'].get('layout',base_actor)/base_actor
+    actor=cfg['actor_lr_end']+.5*(base_actor-cfg['actor_lr_end'])*(1+math.cos(math.pi*progress))
     critic_only=number<=warmup
     critic=cfg['critic_warmup_lr'] if critic_only else min(cfg['critic_warmup_lr'],max(cfg['critic_lr_min'],actor*cfg['critic_lr_mult']))
     probs=[float(p) for p in cfg['train_probabilities']]
@@ -68,10 +71,13 @@ def schedule(cfg,number):
         probs=[p0+(float(p1)-p0)*prob_progress for p0,p1 in zip(probs,probs_end)]
         total=sum(probs)
         probs=[p/total for p in probs]
+    open_ent0=float(cfg.get('opening_entropy_coefficient',0.))
+    open_ent1=float(cfg.get('opening_entropy_coefficient_end',open_ent0))
     return dict(critic_only=critic_only,stage='critic' if critic_only else 'full',
-        learning_rates=dict(actor=actor,adapter=actor,layout=actor,critic=critic),
+        learning_rates=dict(actor=actor,adapter=actor*adapter_mult,layout=actor*layout_mult,critic=critic),
         entropy_coefficient=cfg['entropy_coefficient']+(cfg['entropy_coefficient_end']-cfg['entropy_coefficient'])*progress,
         strategic_entropy_coefficient=cfg['strategic_entropy_coefficient']+(cfg['strategic_entropy_coefficient_end']-cfg['strategic_entropy_coefficient'])*progress,
+        opening_entropy_coefficient=open_ent0+(open_ent1-open_ent0)*progress,
         reference_coefficient=0. if cfg['reference_coefficient']==0 else cfg['reference_coefficient']*(1-min(1.,step/cfg['reference_anneal_updates'])),
         train_probabilities=probs,schedule_progress=progress)
 
@@ -93,6 +99,7 @@ def strategic(row):
 
 def advantages(episodes,cfg):
     flat=[];advs=[];returns=[]
+    opening_return_mode=cfg.get('opening_return_mode','mc')
     for ep in episodes:
         if not ep or not ep[-1]['done']:raise ValueError('Only complete room trajectories are accepted')
         if any(t['done'] for t in ep[:-1]):raise ValueError('Terminal transition inside a room')
@@ -110,16 +117,36 @@ def advantages(episodes,cfg):
                 lam=cfg['reward']['round_gae_lambda'] if interval['round_end'] else cfg['gae_lambda_intra']
                 delta=interval['reward']+gamma*next_value*cont-float(t['value'])
                 gae=delta+gamma*lam*cont*gae;mc=interval['reward']+gamma*cont*mc
-                ea[i]=mc-float(t['value']) if t['a_type'] in OPENING else gae
+                ea[i]=(mc-float(t['value'])) if (t['a_type'] in OPENING and opening_return_mode!='gae') else gae
                 er[i]=ea[i]+float(t['value']);next_value=float(t['value'])
         flat.extend(ep);advs.extend(ea);returns.extend(er)
     if not flat:raise ValueError('No complete trajectories')
     adv=torch.tensor(advs,dtype=torch.float32)
     if len(adv)>1:
-        opening=torch.tensor([r['a_type'] in OPENING for r in flat])
-        masks=(opening,~opening) if opening.sum()>=2 and (~opening).sum()>=2 else (torch.ones(len(flat),dtype=torch.bool),)
-        for mask in masks:
-            group=adv[mask];std=group.std();adv[mask]=(group-group.mean())/(std+1e-8) if std>1e-6 else group-group.mean()
+        def _norm_mask(mask):
+            group=adv[mask];std=group.std()
+            adv[mask]=(group-group.mean())/(std+1e-8) if std>1e-6 else group-group.mean()
+        if cfg.get('adv_norm_mode','global')=='per_mode':
+            strata={}
+            for i,r in enumerate(flat):
+                strata.setdefault((r.get('mode','default'),r['a_type'] in OPENING),[]).append(i)
+            leftovers={False:[],True:[]}
+            for (_,is_open),idxs in strata.items():
+                if len(idxs)>=2:
+                    m=torch.zeros(len(flat),dtype=torch.bool);m[idxs]=True
+                    _norm_mask(m)
+                else:
+                    leftovers[is_open].extend(idxs)
+            for is_open,idxs in leftovers.items():
+                if len(idxs)>=2:
+                    m=torch.zeros(len(flat),dtype=torch.bool);m[idxs]=True
+                    _norm_mask(m)
+                elif len(idxs)==1:
+                    adv[idxs[0]]=0.0
+        else:
+            opening=torch.tensor([r['a_type'] in OPENING for r in flat])
+            masks=(opening,~opening) if opening.sum()>=2 and (~opening).sum()>=2 else (torch.ones(len(flat),dtype=torch.bool),)
+            for mask in masks:_norm_mask(mask)
     return flat,adv,torch.tensor(returns,dtype=torch.float32)
 
 
@@ -178,7 +205,9 @@ def reweight_rooms(episodes,results,cfg):
                 elif term_seat_lp and len(term_seat_lp)==4:nxt_loss=float(term_seat_lp[s_i])
                 else:nxt_loss=cur_loss
                 next_lp_map[(s_i,r_k)]=max(0.0,min(1.0,nxt_loss-cur_loss))
+        mode_name=result.get('mode') or 'default'
         for i,tr in enumerate(ep):
+            tr['mode']=mode_name
             final=i==len(ep)-1
             nxt=result if final else ep[i+1]
             progress=min(14,result['rounds_passed']) if final else nxt['progress']
@@ -302,7 +331,7 @@ def reference_log_probs(reference,flat,cfg,device,devices=None):
     return values
 
 
-def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_bins=None,batch=None,check_finite=True):
+def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_bins=None,batch=None,check_finite=True,opening_count=None):
     device=out['log_prob'].device
     old=torch.tensor([float(r['old_log_prob']) for r in rows],device=device)
     raw=out['log_prob']-old
@@ -317,6 +346,13 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
     entropy=torch.where(mask,out['full_entropy']*cfg['strategic_entropy_multiplier'],out['entropy']).mean()
     # Convert the logical-batch conditional mean to a microbatch contribution.
     bonus=out['full_entropy'][mask].sum()/max(1,strategic_count)*logical_size/len(rows)
+    open_ent_coef=float(cfg.get('opening_entropy_coefficient',0.))
+    if open_ent_coef>0:
+        open_mask=torch.tensor([r['a_type'] in OPENING for r in rows],device=device)
+        eff_open=opening_count if opening_count is not None else int(open_mask.sum())
+        open_bonus=out['full_entropy'][open_mask].sum()/max(1,eff_open)*logical_size/len(rows)
+    else:
+        open_bonus=value.new_zeros(())
     row_pol=-torch.minimum(ratio*adv,ratio.clamp(1-eps,1+eps)*adv)
     if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:
         ls=out['layout_steps']
@@ -340,7 +376,15 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
         clipped=clipped.clone();clipped[idx]=lay_clip
     pol_weights=torch.tensor([float(r.get('policy_weight',1.)) for r in rows],device=device,dtype=row_pol.dtype)
     policy=(row_pol*pol_weights).mean()
-    anchor=.5*(out['log_prob']-ref).square().mean() if ref is not None else value.new_zeros(())
+    if ref is not None:
+        if cfg.get('reference_anchor_mode','l2')=='asymmetric_huber':
+            raw_anchor=F.smooth_l1_loss(out['log_prob'],ref,reduction='none',beta=2.0)
+            w_anchor=torch.where((adv>0)&(out['log_prob'].detach()>ref),0.25,1.0)
+            anchor=(raw_anchor*w_anchor).mean()
+        else:
+            anchor=.5*(out['log_prob']-ref).square().mean()
+    else:
+        anchor=value.new_zeros(())
     aux_coef=float(cfg.get('aux_coefficient',0.25))
     aux_loss=value.new_zeros(())
     aux_vic_acc=value.new_zeros(())
@@ -351,7 +395,7 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
         loss=value;policy=policy.detach()*0;anchor=anchor.detach()*0;kl=kl.detach()*0;clipped=clipped*0
     else:
         if cfg['reference_coefficient']>0 and ref is None:raise ValueError('Missing frozen reference probabilities')
-        loss=policy+cfg['value_coefficient']*value+aux_coef*aux_loss-cfg['entropy_coefficient']*entropy-cfg['strategic_entropy_coefficient']*bonus+cfg['reference_coefficient']*anchor
+        loss=policy+cfg['value_coefficient']*value+aux_coef*aux_loss-cfg['entropy_coefficient']*entropy-cfg['strategic_entropy_coefficient']*bonus-open_ent_coef*open_bonus+cfg['reference_coefficient']*anchor
     return loss,dict(policy=policy,value=value,aux_loss=aux_loss,aux_victory_acc=aux_vic_acc,entropy=entropy,strategic_entropy=bonus,reference_penalty=anchor,kl=kl,clip_fraction=clipped)
 
 
@@ -408,6 +452,7 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,devi
                     for start in range(0,len(flat),cfg['minibatch']):
                         idx=order[start:start+cfg['minibatch']];n=len(idx);rows=[flat[int(i)] for i in idx]
                         nstrat=sum(strategic(r) for r in rows)
+                        nopen=sum(r['a_type'] in OPENING for r in rows)
                         sums=torch.zeros(len(metric_keys),dtype=torch.float64,device=device)
                         finite=torch.ones((),dtype=torch.bool,device=device)
                         optimizer.zero_grad(set_to_none=True)
@@ -422,7 +467,7 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,devi
                                         out=evaluate_prepared(model,batch)
                                         loss,info=objective(out,subrows,adv_device[subdev],returns_device[subdev],cfg,
                                             refs_device[subdev] if refs_device is not None else None,n,nstrat,
-                                            value_bins=value_bins,batch=batch,check_finite=False)
+                                            value_bins=value_bins,batch=batch,check_finite=False,opening_count=nopen)
                                     old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
                                     finite=finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
                                     if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:
@@ -469,7 +514,7 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,devi
                                                 with amp_autocast(dev,cfg['bf16']):
                                                     out=evaluate_prepared(mod,batch)
                                                     loss,info=objective(out,subrows,adv_s,ret_s,cfg,ref_s,n,nstrat,
-                                                        value_bins=vb,batch=batch,check_finite=False)
+                                                        value_bins=vb,batch=batch,check_finite=False,opening_count=nopen)
                                                 old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
                                                 local_finite=local_finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
                                                 if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:

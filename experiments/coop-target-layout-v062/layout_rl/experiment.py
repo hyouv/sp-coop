@@ -81,6 +81,11 @@ def validate_config(cfg):
         if cfg.get('layout_policy_weight') is not None and (not np.isfinite(cfg['layout_policy_weight']) or cfg['layout_policy_weight']<=0):raise ValueError('layout_policy_weight')
         for k in ('hard_win_policy_weight','hard_boss_policy_weight'):
             if cfg.get(k) is not None and (not isinstance(cfg[k],(int,float)) or not np.isfinite(cfg[k]) or cfg[k]<1):raise ValueError(k)
+        if cfg.get('adv_norm_mode') not in (None,'global','per_mode'):raise ValueError('adv_norm_mode')
+        if cfg.get('reference_anchor_mode') not in (None,'l2','asymmetric_huber'):raise ValueError('reference_anchor_mode')
+        if cfg.get('opening_return_mode') not in (None,'mc','gae'):raise ValueError('opening_return_mode')
+        for k in ('opening_entropy_coefficient','opening_entropy_coefficient_end'):
+            if cfg.get(k) is not None and (not isinstance(cfg[k],(int,float)) or not np.isfinite(cfg[k]) or cfg[k]<0):raise ValueError(k)
         if cfg.get('aux_coefficient') is not None and (not isinstance(cfg['aux_coefficient'],(int,float)) or not np.isfinite(cfg['aux_coefficient']) or cfg['aux_coefficient']<0):raise ValueError('aux_coefficient')
         if cfg['run_until_plateau'] or cfg['evaluation_temperature']!=0:raise ValueError('Repository recipe requires finite training and greedy evaluation')
         for key in ('actor_lr_end','critic_warmup_lr','critic_lr_min','critic_lr_mult'):
@@ -156,7 +161,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     else:
         # Runtime concurrency and the final update bound may change; optimization semantics may not.
         mutable={'workers','min_batch','batch_ms','updates'}
-        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end'}
+        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end'}
         if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
         if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
     if cfg['initialization']=='bot600_bc_from_random':
