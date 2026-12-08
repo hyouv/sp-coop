@@ -23,7 +23,7 @@ class FullInventoryChecks(unittest.TestCase):
     def test_all_40_overflow_instances_and_actions_are_encoded(self):
         f=self.frame;enc=encode_frame(f,self.catalog)
         self.assertEqual(len(enc.cat_ids),161)
-        cat=np.empty((161,12),np.int32);cont=np.empty((161,28),np.float32);valid=np.empty(161,bool)
+        cat=np.empty((161,12),np.int32);cont=np.empty((161,36),np.float32);valid=np.empty(161,bool)
         uidmap,_=_fill_features_numpy(f,self.catalog,cat,cont,valid,0)
         self.assertEqual(set(uidmap),{p['uid'] for k in ('hand','temp','board') for p in f['own'][k] if p})
         self.assertEqual(len(uidmap),55)

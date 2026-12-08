@@ -262,7 +262,7 @@ class RepositoryLearningChecks(unittest.TestCase):
         self.assertEqual(stats['stage'],'critic');self.assertGreater(stats['grad_critic'],0)
         self.assertEqual(stats['grad_actor'],0);self.assertEqual(stats['data_passes'],2)
         for n,p in f.model.named_parameters():
-            if not n.startswith(('critic_head.','critic_encoder.')):self.assertTrue(torch.equal(p,before[n]),n)
+            if not n.startswith(('critic_head.','critic_encoder.','critic_own_proj.','critic_team_proj.')):self.assertTrue(torch.equal(p,before[n]),n)
         self.assertTrue(opt.state)
         current=repo.configure_update(f.model,opt,cfg,6)
         self.assertFalse(opt.state)

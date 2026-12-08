@@ -15,7 +15,7 @@ class GPUDispatchChecks(unittest.TestCase):
         try:
             names=[]
             for n in (605,605,5005):
-                source=(np.arange(n*12,dtype=np.int32).reshape(n,12),np.arange(n*28,dtype=np.float32).reshape(n,28)/7,np.arange(n)%2==0)
+                source=(np.arange(n*12,dtype=np.int32).reshape(n,12),np.arange(n*36,dtype=np.float32).reshape(n,36)/7,np.arange(n)%2==0)
                 writer.send(('obs',0,{},None,source));descriptor=pipe.msg[4];names.append(descriptor['name'])
                 actual=pool._read(0,descriptor)
                 for a,b in zip(source,actual):np.testing.assert_array_equal(a,b);self.assertEqual(a.dtype,b.dtype)

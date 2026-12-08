@@ -17,7 +17,7 @@ from layout_rl.inventory_codec import encode_frame_into
 from layout_rl.inventory_team import encode_team_into
 
 def encode(frame,catalog,layout=False):
-    cat=np.empty((605,12),np.int32);cont=np.empty((605,28),np.float32);valid=np.empty(605,bool)
+    cat=np.empty((605,12),np.int32);cont=np.empty((605,36),np.float32);valid=np.empty(605,bool)
     dec=encode_frame_into(frame,catalog,cat[:121],cont[:121],valid[:121],prep_steps=0)
     encode_team_into(frame,catalog,cat[121:],cont[121:],valid[121:],[0]*4)
     if layout:
