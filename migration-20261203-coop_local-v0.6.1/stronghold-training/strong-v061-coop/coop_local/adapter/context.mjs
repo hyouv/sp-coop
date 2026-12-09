@@ -45,8 +45,17 @@ export function isSoloMode(modeId) {
 }
 
 function installCoopCurriculumModes(rawData) {
-  const modes = rawData?.config?.modes;
-  if (!modes) return;
+  if (!rawData?.config?.modes) return rawData;
+  const modes = { ...rawData.config.modes };
+  const schedule = rawData.choices?.schedule ? { ...rawData.choices.schedule } : null;
+  const bosses = rawData.bosses
+    ? Object.fromEntries(
+        Object.entries(rawData.bosses).map(([k, b]) => [
+          k,
+          b && typeof b === 'object' ? { ...b, bloodByMode: { ...(b.bloodByMode || {}) } } : b,
+        ]),
+      )
+    : rawData.bosses;
   const geom = (a, b, alpha) => Math.pow(a, 1 - alpha) * Math.pow(b, alpha);
   const bands = [
     // [startIdx, lowModeId, highModeId, lowDiff, highDiff, scaleFromSelf]
@@ -86,11 +95,11 @@ function installCoopCurriculumModes(rawData) {
         code: `AC-MP-C${tier}`,
         enemyScale: newEsc,
       };
-      if (rawData.choices?.schedule?.[hiId]) {
-        rawData.choices.schedule[modeId] = rawData.choices.schedule[hiId];
+      if (schedule?.[hiId]) {
+        schedule[modeId] = schedule[hiId];
       }
-      if (rawData.bosses) {
-        for (const boss of Object.values(rawData.bosses)) {
+      if (bosses) {
+        for (const boss of Object.values(bosses)) {
           if (!boss || typeof boss !== 'object') continue;
           const bp = boss.bloodPoint;
           if (!bp) continue;
@@ -98,16 +107,21 @@ function installCoopCurriculumModes(rawData) {
           const bLo = Number(bp[loDiff] ?? bHi);
           if (!Number.isFinite(bHi) || !Number.isFinite(bLo)) continue;
           const val = Math.max(1, Math.round(scaleSelf ? bHi * selfMul : geom(bLo, bHi, alpha)));
-          if (!boss.bloodByMode) boss.bloodByMode = {};
           boss.bloodByMode[modeId] = val;
         }
       }
     }
   }
+  return {
+    ...rawData,
+    config: { ...rawData.config, modes },
+    ...(schedule ? { choices: { ...rawData.choices, schedule } } : {}),
+    ...(bosses ? { bosses } : {}),
+  };
 }
 
 const dataErrors = [];
-export const data = getVersionData(config.version, {
+const rawData = getVersionData(config.version, {
   log: {
     info() {},
     warn(...args) { dataErrors.push(args.join(' ')); },
@@ -115,7 +129,7 @@ export const data = getVersionData(config.version, {
   },
 });
 
-installCoopCurriculumModes(data);
+export const data = installCoopCurriculumModes(rawData);
 
 if (data.config?.version?.id !== config.version || dataErrors.length) {
   throw new Error(`Regulation data missing: ${dataErrors.join('; ')}`);
