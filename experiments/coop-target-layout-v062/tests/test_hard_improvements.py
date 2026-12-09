@@ -9,10 +9,11 @@ import torch
 from layout_rl.bc_select import filter_shards
 from layout_rl.experiment import validate_config
 from layout_rl.geometry import get_range_geometry
-from layout_rl.model import TargetPolicy
+from layout_rl.model import PolicyConfig, TargetPolicy
 from layout_rl.repository_ppo import reweight_rooms
-from layout_rl.runtime import Catalog, PolicyConfig
+from layout_rl.runtime import DATA
 from layout_rl.win_replay import WinReplayBuffer
+from stronghold_rl.catalog import get_catalog
 
 
 def _base_cfg(**overrides):
@@ -170,8 +171,8 @@ class TestHardImprovements(unittest.TestCase):
             self.assertEqual(buf2.total_added, 3)
 
     def test_tile_occ_coverage_table_parity_and_gradient(self):
-        from layout_rl.inventory_codec import BOARD_OFFSET, N_TOKENS, N_CAT, N_CONT
-        catalog = Catalog.load()
+        from layout_rl.inventory_codec import BOARD_OFFSET, CONT_DIM
+        catalog = get_catalog(DATA)
         geom = get_range_geometry(catalog)
         self.assertEqual(geom.coverage_table.shape, (geom.num_unique_ranges, 144, 36))
         # Self tile must always be 0.0; 3x3 neighbors at least 0.5; values in {0.0, 0.5, 1.0}
@@ -192,9 +193,10 @@ class TestHardImprovements(unittest.TestCase):
         model = TargetPolicy(catalog, PolicyConfig(d_model=32, n_heads=2, n_layers=1, dim_ff=64, dropout=0.0))
         self.assertNotIn('range_cov_table', model.state_dict())
 
-        cat = torch.zeros((1, N_TOKENS, N_CAT), dtype=torch.long)
-        cont = torch.zeros((1, N_TOKENS, N_CONT), dtype=torch.float32)
-        valid = torch.ones((1, N_TOKENS), dtype=torch.bool)
+        cat = torch.zeros((1, 5 * 121, 12), dtype=torch.long)
+        cont = torch.randn((1, 5 * 121, CONT_DIM), dtype=torch.float32) * 0.1
+        valid = torch.ones((1, 5 * 121), dtype=torch.bool)
+        cat[:, 2, 10] = 1  # stage_id
         chess_id = next(iter(catalog.chess_meta.keys()))
         spec = {
             'deployCap': 2, 'maxStash': 0,
