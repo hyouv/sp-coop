@@ -154,7 +154,8 @@ def format_update_summary(metrics,room_results=None):
     stage=metrics.get('stage','full')
     ro=metrics.get('rollout') or {}
     bm=ro.get('by_mode') or {}
-    short={'mode_multi_normal':'N','mode_multi_hard':'H','mode_multi_abyss':'A'}
+    short={'mode_multi_funny':'F','mode_multi_normal':'N','mode_multi_hard':'H','mode_multi_abyss':'A'}
+    for _i in range(1,21):short[f'mode_multi_{_i}']=f'M{_i}'
     modes=' '.join(f"{short.get(m,m)}={d.get('wins',0)/max(1,d.get('games',0)):.3f}({d.get('wins',0)}/{d.get('games',0)})" for m,d in bm.items())
     l5,l6=_shop_level_rates(room_results)
     ep=(metrics.get('epoch_statistics') or [{}])[-1]

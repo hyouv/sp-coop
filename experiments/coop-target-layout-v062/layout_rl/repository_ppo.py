@@ -220,7 +220,10 @@ def reweight_rooms(episodes,results,cfg):
     for ep,result in zip(episodes,results):
         if not ep or not ep[-1]['done']:raise ValueError('Incomplete room')
         boss_dmg_ratio=max(0.,min(1.,float(result.get('boss_damage_ratio') or 0.)))
-        is_hard_mode=result.get('mode') in ('mode_multi_hard','mode_multi_abyss')
+        mode_id=str(result.get('mode') or '')
+        is_hard_mode=mode_id in ('mode_multi_hard','mode_multi_abyss') or (
+            mode_id.startswith('mode_multi_') and mode_id[11:].isdigit() and int(mode_id[11:])>=11
+        )
         if is_hard_mode and result.get('victory'):ep_pol_w=hard_win_w
         elif is_hard_mode and int(result.get('rounds_passed',0))>=13 and boss_dmg_ratio>=0.5:ep_pol_w=hard_boss_w
         else:ep_pol_w=1.

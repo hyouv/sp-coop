@@ -521,6 +521,46 @@ def get_catalog(data_dir: Path | None = None) -> GameCatalog:
             if sc_map:
                 mode_enemy_scale[str(mid)] = sc_map
 
+    # Mirror the 20-tier co-op curriculum modes (mode_multi_1..20, 5 tiers per official difficulty)
+    # installed in coop_local/adapter/context.mjs so observation features match combat scaling exactly.
+    _coop_bands = (
+        (1, "mode_multi_funny", "mode_multi_funny", "FUNNY", "FUNNY", True),
+        (6, "mode_multi_funny", "mode_multi_normal", "FUNNY", "NORMAL", False),
+        (11, "mode_multi_normal", "mode_multi_hard", "NORMAL", "HARD", False),
+        (16, "mode_multi_hard", "mode_multi_abyss", "HARD", "ABYSS", False),
+    )
+    for _start, _lo_id, _hi_id, _lo_diff, _hi_diff, _scale_self in _coop_bands:
+        _lo_sc = mode_enemy_scale.get(_lo_id)
+        _hi_sc = mode_enemy_scale.get(_hi_id)
+        if not _lo_sc or not _hi_sc:
+            continue
+        for _step in range(1, 6):
+            _tier = _start + _step - 1
+            _mid = f"mode_multi_{_tier}"
+            _alpha = _step / 5.0
+            _self_mul = 0.6 + 0.1 * (_step - 1)
+            _new_sc: dict[int, tuple[float, float, float]] = {}
+            for _rk, (_ha, _hh, _hs) in _hi_sc.items():
+                _la, _lh, _ls = _lo_sc.get(_rk, (_ha, _hh, _hs))
+                if _scale_self:
+                    _new_sc[_rk] = (round(_ha * _self_mul, 6), round(_hh * _self_mul, 6), round(_hs, 6))
+                else:
+                    _new_sc[_rk] = (
+                        round((_la ** (1.0 - _alpha)) * (_ha ** _alpha), 6),
+                        round((_lh ** (1.0 - _alpha)) * (_hh ** _alpha), 6),
+                        round((_ls ** (1.0 - _alpha)) * (_hs ** _alpha), 6),
+                    )
+            mode_enemy_scale[_mid] = _new_sc
+            if _hi_id in mode_boss_weights:
+                mode_boss_weights[_mid] = mode_boss_weights[_hi_id]
+            for _bm in boss_meta.values():
+                _b_hi = _bm.blood_by_diff.get(_hi_diff)
+                if _b_hi is None:
+                    continue
+                _b_lo = _bm.blood_by_diff.get(_lo_diff, _b_hi)
+                _val = max(1.0, float(round(_b_hi * _self_mul if _scale_self else (_b_lo ** (1.0 - _alpha)) * (_b_hi ** _alpha))))
+                _bm.blood_by_mode[_mid] = _val
+
     return GameCatalog(
         entity_to_idx=entity_to_idx,
         num_entities=len(entity_to_idx) + 1,

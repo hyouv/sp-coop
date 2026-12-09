@@ -232,6 +232,37 @@ class TestHardImprovements(unittest.TestCase):
         self.assertAlmostEqual(float(out_cpu['log_prob'][0]), float(ev1['log_prob'][0]), places=5)
         self.assertAlmostEqual(float(out_cpu['entropy'][0]), float(out_tns['entropy'][0]), places=5)
 
+    def test_coop_20_tier_curriculum_modes(self):
+        from layout_rl.runtime import WORKER
+        from layout_rl.timed_client import TimedRoomClient as RoomClient
+        catalog = get_catalog(DATA)
+        # Verify monotonic HP scaling across tiers 1..20 and exact endpoint matches at 5/10/15/20
+        prev_hp = 0.0
+        for tier in range(1, 21):
+            mid = f'mode_multi_{tier}'
+            atk, hp, spd = catalog.enemy_scale(mid, 10)
+            self.assertGreater(hp, 0.0)
+            self.assertGreaterEqual(hp, prev_hp)
+            prev_hp = hp
+        for tier, ref in ((5, 'mode_multi_funny'), (10, 'mode_multi_normal'), (15, 'mode_multi_hard'), (20, 'mode_multi_abyss')):
+            self.assertEqual(catalog.enemy_scale(f'mode_multi_{tier}', 10), catalog.enemy_scale(ref, 10))
+        # Verify Hard curriculum tiers 11..14 sit strictly between normal and hard
+        n_hp = catalog.enemy_scale('mode_multi_normal', 10)[1]
+        h_hp = catalog.enemy_scale('mode_multi_hard', 10)[1]
+        for tier in (11, 12, 13, 14):
+            hp = catalog.enemy_scale(f'mode_multi_{tier}', 10)[1]
+            self.assertGreater(hp, n_hp)
+            self.assertLess(hp, h_hp)
+        # Verify live Node engine accepts mode_multi_11 and mode_multi_13
+        room = RoomClient(worker_script=WORKER)
+        try:
+            for mid in ('mode_multi_11', 'mode_multi_13'):
+                frame = room.reset(12345, mid, 0, compact=True)
+                self.assertEqual(frame['pub']['modeId'], mid)
+                self.assertEqual(frame['pub']['difficulty'], 'HARD')
+        finally:
+            room.close()
+
 
 if __name__ == '__main__':
     unittest.main()

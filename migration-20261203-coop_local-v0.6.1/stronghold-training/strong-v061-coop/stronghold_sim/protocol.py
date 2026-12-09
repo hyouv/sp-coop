@@ -17,6 +17,8 @@ COOP_MODES: tuple[str, ...] = (
     "mode_multi_abyss",
 )
 
+COOP_CURRICULUM_MODES: tuple[str, ...] = tuple(f"mode_multi_{i}" for i in range(1, 21))
+
 SOLO_TIER1_MODES: tuple[str, ...] = (
     "mode_single_1",
     "mode_single_2",

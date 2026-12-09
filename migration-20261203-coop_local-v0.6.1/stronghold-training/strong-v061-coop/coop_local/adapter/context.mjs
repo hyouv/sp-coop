@@ -21,11 +21,16 @@ if (config.version !== 'act3autochess@V3_1') {
   throw new Error('This project targets Regulation V3_1 exclusively');
 }
 
+export const COOP_CURRICULUM_MODES = Object.freeze(
+  Array.from({ length: 20 }, (_, i) => `mode_multi_${i + 1}`)
+);
+
 export const COOP_MODES = Object.freeze([
   'mode_multi_funny',
   'mode_multi_normal',
   'mode_multi_hard',
   'mode_multi_abyss',
+  ...COOP_CURRICULUM_MODES,
 ]);
 
 export const SOLO_MODES = Object.freeze([
@@ -39,6 +44,68 @@ export function isSoloMode(modeId) {
   return SOLO_MODES.includes(modeId);
 }
 
+function installCoopCurriculumModes(rawData) {
+  const modes = rawData?.config?.modes;
+  if (!modes) return;
+  const geom = (a, b, alpha) => Math.pow(a, 1 - alpha) * Math.pow(b, alpha);
+  const bands = [
+    // [startIdx, lowModeId, highModeId, lowDiff, highDiff, scaleFromSelf]
+    [1, 'mode_multi_funny', 'mode_multi_funny', 'FUNNY', 'FUNNY', true],
+    [6, 'mode_multi_funny', 'mode_multi_normal', 'FUNNY', 'NORMAL', false],
+    [11, 'mode_multi_normal', 'mode_multi_hard', 'NORMAL', 'HARD', false],
+    [16, 'mode_multi_hard', 'mode_multi_abyss', 'HARD', 'ABYSS', false],
+  ];
+  for (const [startIdx, loId, hiId, loDiff, hiDiff, scaleSelf] of bands) {
+    const loM = modes[loId];
+    const hiM = modes[hiId];
+    if (!loM || !hiM) continue;
+    for (let step = 1; step <= 5; step++) {
+      const tier = startIdx + step - 1;
+      const modeId = `mode_multi_${tier}`;
+      const alpha = step / 5;
+      const selfMul = 0.6 + 0.1 * (step - 1); // 0.6, 0.7, 0.8, 0.9, 1.0
+      const loEsc = loM.enemyScale || {};
+      const hiEsc = hiM.enemyScale || {};
+      const newEsc = {};
+      for (const [rk, hiRow] of Object.entries(hiEsc)) {
+        const loRow = loEsc[rk] || hiRow;
+        const hp = scaleSelf ? Number(hiRow.hp ?? 1) * selfMul : geom(Number(loRow.hp ?? 1), Number(hiRow.hp ?? 1), alpha);
+        const atk = scaleSelf ? Number(hiRow.atk ?? 1) * selfMul : geom(Number(loRow.atk ?? 1), Number(hiRow.atk ?? 1), alpha);
+        const speed = scaleSelf ? Number(hiRow.speed ?? 1) : geom(Number(loRow.speed ?? 1), Number(hiRow.speed ?? 1), alpha);
+        const entry = { ...hiRow, hp: Number(hp.toFixed(6)), atk: Number(atk.toFixed(6)), speed: Number(speed.toFixed(6)) };
+        if (hiRow.supplyHp != null || loRow.supplyHp != null) {
+          const sLo = Number(loRow.supplyHp ?? 1);
+          const sHi = Number(hiRow.supplyHp ?? 1);
+          entry.supplyHp = Number((scaleSelf ? sHi * selfMul : geom(sLo, sHi, alpha)).toFixed(6));
+        }
+        newEsc[rk] = entry;
+      }
+      modes[modeId] = {
+        ...hiM,
+        modeId,
+        code: `AC-MP-C${tier}`,
+        enemyScale: newEsc,
+      };
+      if (rawData.choices?.schedule?.[hiId]) {
+        rawData.choices.schedule[modeId] = rawData.choices.schedule[hiId];
+      }
+      if (rawData.bosses) {
+        for (const boss of Object.values(rawData.bosses)) {
+          if (!boss || typeof boss !== 'object') continue;
+          const bp = boss.bloodPoint;
+          if (!bp) continue;
+          const bHi = Number(bp[hiDiff]);
+          const bLo = Number(bp[loDiff] ?? bHi);
+          if (!Number.isFinite(bHi) || !Number.isFinite(bLo)) continue;
+          const val = Math.max(1, Math.round(scaleSelf ? bHi * selfMul : geom(bLo, bHi, alpha)));
+          if (!boss.bloodByMode) boss.bloodByMode = {};
+          boss.bloodByMode[modeId] = val;
+        }
+      }
+    }
+  }
+}
+
 const dataErrors = [];
 export const data = getVersionData(config.version, {
   log: {
@@ -47,6 +114,8 @@ export const data = getVersionData(config.version, {
     error(...args) { dataErrors.push(args.join(' ')); },
   },
 });
+
+installCoopCurriculumModes(data);
 
 if (data.config?.version?.id !== config.version || dataErrors.length) {
   throw new Error(`Regulation data missing: ${dataErrors.join('; ')}`);
