@@ -227,7 +227,7 @@ class TestHardImprovements(unittest.TestCase):
             out_cpu = model.act_layout(cat, cont, valid, [spec], [np.random.default_rng(7)], temperature=0.0, device='cpu', decode_on_cpu=True)
             out_tns = model.act_layout(cat, cont, valid, [spec], [np.random.default_rng(7)], temperature=0.0, device='cpu', decode_on_cpu=False)
             ev1 = model.evaluate_layout(cat, cont, valid, out_cpu['records'])
-        self.assertEqual(out_cpu['records'][0]['choices'], out_tns['records'][0]['choices'])
+        self.assertEqual(out_cpu['records'][0]['choices'].tolist(), out_tns['records'][0]['choices'].tolist())
         self.assertAlmostEqual(float(out_cpu['log_prob'][0]), float(out_tns['log_prob'][0]), places=5)
         self.assertAlmostEqual(float(out_cpu['log_prob'][0]), float(ev1['log_prob'][0]), places=5)
         self.assertAlmostEqual(float(out_cpu['entropy'][0]), float(out_tns['entropy'][0]), places=5)
