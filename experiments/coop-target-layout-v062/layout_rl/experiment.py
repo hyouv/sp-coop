@@ -197,6 +197,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
         replay_buffer=WinReplayBuffer.from_config(cfg['win_replay'],seed=cfg['seed']+rank)
         if resume:
             replay_buffer.load(output/'win_replay.pt')
+        elif cfg['win_replay'].get('seed_file'):
+            seed_path=Path(cfg['win_replay']['seed_file'])
+            if not seed_path.is_absolute():seed_path=ROOT/seed_path
+            if not replay_buffer.load(seed_path):raise FileNotFoundError(f'Missing win_replay seed_file: {seed_path}')
     if repository_recipe:
         if best is not None:best=tuple(best)
         if cfg['reference_coefficient']>0:
