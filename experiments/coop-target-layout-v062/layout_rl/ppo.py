@@ -103,10 +103,10 @@ def objective(out,old_lp,old_value,adv,returns,cfg):
     kl=((ratio-1)-logratio)
     return loss,dict(policy=policy,value=value,entropy=entropy,kl=kl,clip_fraction=(ratio.sub(1).abs()>eps).float().mean())
 
-def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
+def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,replay_buffer=None,room_results=None):
     if cfg.get('ppo_recipe')=='repository-normal-v1':
         from .repository_ppo import update as repository_update
-        return repository_update(model,optimizer,groups,episodes,cfg,device,reference)
+        return repository_update(model,optimizer,groups,episodes,cfg,device,reference,replay_buffer=replay_buffer,room_results=room_results)
     validate_kl_mode(cfg)
     if cfg.get('prepared_ppo') or cfg.get('microbatch',cfg['minibatch'])<cfg['minibatch']:
         return microbatched_update(model,optimizer,groups,episodes,cfg,device)
