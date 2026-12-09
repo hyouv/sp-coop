@@ -144,7 +144,9 @@ class TestHardImprovements(unittest.TestCase):
         )
         # Only the 3 Hard wins qualify
         self.assertEqual(len(extracted), 3)
+        self.assertFalse(buf.dirty)
         buf.add_extracted(extracted)
+        self.assertTrue(buf.dirty)
         # Bounded by capacity=2
         self.assertEqual(len(buf), 2)
         self.assertEqual(buf.total_added, 3)
@@ -156,8 +158,10 @@ class TestHardImprovements(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / 'win_replay.pt'
             buf.save(p)
+            self.assertFalse(buf.dirty)
             buf2 = WinReplayBuffer(capacity=2, modes=('mode_multi_hard',))
             self.assertTrue(buf2.load(p))
+            self.assertFalse(buf2.dirty)
             self.assertEqual(len(buf2), 2)
             self.assertEqual(buf2.total_added, 3)
 

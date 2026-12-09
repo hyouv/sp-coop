@@ -365,6 +365,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
             for number in numbers:
                 if stopped_for_plateau:break
                 if broadcast_bool((output/'stop.request').exists() if is_main else False,src=0,device=device):
+                    if is_main and replay_buffer is not None and len(replay_buffer)>0 and replay_buffer.dirty:
+                        replay_buffer.save(output/'win_replay.pt')
                     progress(dict(phase='stopped_at_update_boundary',update=number-1));return
                 update_cfg=cfg
                 if repository_recipe:
@@ -429,8 +431,6 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     progress(dict(event='update',phase='updated',**metrics))
                     if (output/'last.pt').exists():shutil.copy2(output/'last.pt',output/'previous_update.pt')
                     save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance,evaluation_pending=needs_eval)
-                    if replay_buffer is not None and len(replay_buffer)>0:
-                        replay_buffer.save(output/'win_replay.pt')
                 if needs_eval:
                     score=evaluate(pool,number)
                     if best is None or score>best:
@@ -439,6 +439,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     if is_main:
                         save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
                         save(output/f'update_{number:04d}.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        if replay_buffer is not None and len(replay_buffer)>0 and (replay_buffer.dirty or not (output/'win_replay.pt').exists()):
+                            replay_buffer.save(output/'win_replay.pt')
                         selection=plateau_status(output,cfg)
                         if selection:
                             atomic_json(output/'selection-state.json',selection);stopped_for_plateau=selection['stop']

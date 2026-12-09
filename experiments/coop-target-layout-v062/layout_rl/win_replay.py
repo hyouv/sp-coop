@@ -15,12 +15,30 @@ _KEEP_KEYS = (
 )
 
 
+def _detach_clone(v):
+    if isinstance(v, torch.Tensor):
+        return v.detach().cpu().clone()
+    if isinstance(v, np.ndarray):
+        return v.copy()
+    if isinstance(v, dict):
+        return {k: _detach_clone(val) for k, val in v.items()}
+    if isinstance(v, tuple):
+        return tuple(_detach_clone(val) for val in v)
+    if isinstance(v, list):
+        return [_detach_clone(val) for val in v]
+    return v
+
+
 def _compact_row(row, ret_val):
-    out = {k: row[k] for k in _KEEP_KEYS if k in row}
+    out = {}
+    for k in _KEEP_KEYS:
+        if k not in row:
+            continue
+        if k == 'layout' and isinstance(row[k], dict):
+            out[k] = {lk: _detach_clone(lv) for lk, lv in row[k].items() if lk != 'old_step_log_probs'}
+        else:
+            out[k] = _detach_clone(row[k])
     out['returns'] = float(ret_val)
-    if 'layout' in out and isinstance(out['layout'], dict):
-        # Drop old_step_log_probs (not needed for SIL/BC) to keep buffer lean.
-        out['layout'] = {k: v for k, v in out['layout'].items() if k != 'old_step_log_probs'}
     return out
 
 
@@ -34,6 +52,7 @@ class WinReplayBuffer:
         self.episodes = deque(maxlen=self.capacity)
         self.rng = random.Random(int(seed))
         self.total_added = 0
+        self._dirty = False
 
     @classmethod
     def from_config(cls, replay_cfg, seed=20261209):
@@ -82,7 +101,13 @@ class WinReplayBuffer:
                 self.episodes.append(ep)
                 added += 1
         self.total_added += added
+        if added > 0:
+            self._dirty = True
         return added
+
+    @property
+    def dirty(self):
+        return self._dirty
 
     def sample(self, batch_size):
         all_rows = [row for ep in self.episodes for row in ep]
@@ -104,14 +129,17 @@ class WinReplayBuffer:
             episodes=list(self.episodes),
         ), tmp)
         tmp.replace(path)
+        self._dirty = False
 
     def load(self, path):
         path = Path(path)
         if not path.is_file():
             return False
         payload = torch.load(path, map_location='cpu', weights_only=False)
-        self.episodes = deque(payload.get('episodes', []), maxlen=self.capacity)
+        raw_eps = payload.get('episodes', [])
+        self.episodes = deque(([_detach_clone(r) for r in ep] for ep in raw_eps), maxlen=self.capacity)
         self.total_added = int(payload.get('total_added', len(self.episodes)))
+        self._dirty = False
         return True
 
 
