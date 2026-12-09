@@ -22,8 +22,8 @@
   "microbatch": 512,
   "prepared_ppo": true,
   "learning_rates": {
-    "actor": 2.5e-05,
-    "adapter": 2.5e-05,
+    "actor": 1.8e-05,
+    "adapter": 1.8e-05,
     "layout": 5e-05,
     "critic": 0.0001
   },
@@ -110,10 +110,10 @@
     "round_gae_lambda": 0.95,
     "lp_loss_start_round": 9
   },
-  "notes": "v4 single-GPU (GPU 1) 12h continuation of M12/M13/M14/M15 curriculum (win_replay disabled).",
+  "notes": "v4 single-GPU (GPU 1) 12h continuation of M12/M13/M14/M15 curriculum (own_lp_weight=0.0, actor/adapter lr=1.8e-5, layout lr=5e-5, win_replay=off).",
   "credit_assignment": "seat_local_plus_team_reward_v2",
   "local_penalty_divisor": 1,
-  "own_lp_weight": 0.5,
+  "own_lp_weight": 0.0,
   "minimum_available_ram_gib": 4,
   "early_monitor_updates": 10,
   "early_eval_updates": [
