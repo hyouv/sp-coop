@@ -402,7 +402,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     hidden_cleared=sum(bool(r.get('hidden_cleared')) for r in room_results if r.get('mode')==m))
                     for m in cfg['train_modes']}
                 progress(dict(phase='optimizing',update=number));start=time.perf_counter()
-                if repository_recipe:
+                if replay_buffer is not None:
                     metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference,replay_buffer=replay_buffer,room_results=local_results)
                 else:
                     metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference)
