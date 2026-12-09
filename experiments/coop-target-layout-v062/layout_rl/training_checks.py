@@ -101,7 +101,7 @@ def critic_check(model,episodes,cfg,device):
     from .repository_ppo import advantages
     from .bc_batches import prepare_batch,evaluate_prepared,map_tensors
     from stronghold_rl.model import amp_autocast
-    flat,_,returns=advantages(episodes,cfg)
+    flat,_,returns=advantages(episodes,cfg,distributed=False)
     indices=torch.linspace(0,len(flat)-1,min(cfg['microbatch'],len(flat))).long()
     batch=map_tensors(prepare_batch([dict(flat[int(i)],returns=float(returns[i])) for i in indices]),lambda t:t.to(device))
     was_training=model.training;model.eval()

@@ -63,7 +63,7 @@ def strategic(row):
     return row['kind']=='economy' and (row.get('phase','PREP')!='PREP' or row['a_type'] in STRATEGIC_ACTION_TYPES)
 
 
-def advantages(episodes,cfg):
+def advantages(episodes,cfg,*,distributed=True):
     flat=[];advs=[];returns=[]
     opening_return_mode=cfg.get('opening_return_mode','mc')
     for ep in episodes:
@@ -89,7 +89,7 @@ def advantages(episodes,cfg):
     if not flat:raise ValueError('No complete trajectories')
     adv=torch.tensor(advs,dtype=torch.float32)
     from .dist_utils import is_dist
-    if is_dist():
+    if distributed and is_dist():
         import torch.distributed as dist
         dist_dev=torch.device(f'cuda:{torch.cuda.current_device()}') if (dist.get_backend()=='nccl' and torch.cuda.is_available()) else torch.device('cpu')
         if cfg.get('adv_norm_mode','global')=='per_mode':
