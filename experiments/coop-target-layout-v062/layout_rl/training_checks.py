@@ -167,10 +167,15 @@ def format_update_summary(metrics,room_results=None):
     ro_s=float(ro.get('elapsed_sec',0.))
     opt_s=float(metrics.get('optimizer_seconds',0.))
     aux_s=f" aux={float(metrics['aux_loss']):.3f}(v:{float(metrics.get('aux_victory_acc',0.)):.2f})" if 'aux_loss' in metrics else ''
+    rep_s=''
+    if 'replay_buffer_episodes' in metrics:
+        rep_eps=int(metrics['replay_buffer_episodes'])
+        rep_loss=metrics.get('replay_loss')
+        rep_s=f" | rep={rep_eps}({float(rep_loss):.3f})" if isinstance(rep_loss,(int,float)) else f" | rep={rep_eps}"
     return (f"[{ts}] u{u:03d} ({stage}) | {modes} rnd={float(ro.get('avg_rounds',0.)):.2f} | "
         f"L5={l5*100:.1f}% L6={l6*100:.1f}% | "
         f"kl={float(metrics.get('kl',0.)):.4f}(e:{float(bkl.get('economy',0.)):.4f},l:{float(bkl.get('layout',0.)):.4f}) "
-        f"cf={float(metrics.get('clip_fraction',0.)):.3f} ev={ev_s}{aux_s} | "
+        f"cf={float(metrics.get('clip_fraction',0.)):.3f} ev={ev_s}{aux_s}{rep_s} | "
         f"ent={float(metrics.get('entropy',0.)):.3f} sent={float(metrics.get('strategic_entropy',0.)):.3f} | "
         f"lr={lr:.1e} | lay_blk={int(lay.get('blocked',0))} err={int(ro.get('sim_errors',0))} | {ro_s:.0f}s+{opt_s:.0f}s")
 

@@ -92,13 +92,26 @@ def validate_config(cfg):
             if not np.isfinite(cfg[key]) or cfg[key]<=0:raise ValueError(key)
         if not np.isfinite(cfg['reference_coefficient']) or cfg['reference_coefficient']<0:raise ValueError('reference_coefficient')
     elif cfg.get('ppo_recipe') is not None:raise ValueError('Unknown PPO recipe')
-    optional_reward={'late_round_progress','late_round_start','boss_damage'} if cfg.get('ppo_recipe')=='repository-normal-v1' else set()
+    optional_reward={'late_round_progress','late_round_start','boss_damage','lp_loss_start_round'} if cfg.get('ppo_recipe')=='repository-normal-v1' else set()
     rw=cfg['reward']
     if any(rw.get(k)!=v for k,v in expected.items()) or any(k not in expected and k not in optional_reward for k in rw):
         raise ValueError('Reward changes require an explicit collector/GAE implementation change')
     for k in ('late_round_progress','boss_damage'):
         if k in rw and (not isinstance(rw[k],(int,float)) or not np.isfinite(rw[k]) or rw[k]<0):raise ValueError(k)
     if 'late_round_start' in rw and (not isinstance(rw['late_round_start'],int) or not 1<=rw['late_round_start']<=14):raise ValueError('late_round_start')
+    if 'lp_loss_start_round' in rw and (not isinstance(rw['lp_loss_start_round'],int) or not 1<=rw['lp_loss_start_round']<=15):raise ValueError('lp_loss_start_round')
+    if cfg.get('win_replay') is not None:
+        wr=cfg['win_replay']
+        if not isinstance(wr,dict):raise ValueError('win_replay must be a dict')
+        if wr.get('enabled'):
+            if not isinstance(wr.get('capacity',64),int) or wr.get('capacity',64)<1:raise ValueError('win_replay.capacity')
+            if not isinstance(wr.get('steps_per_update',2),int) or wr.get('steps_per_update',2)<1:raise ValueError('win_replay.steps_per_update')
+            if not isinstance(wr.get('batch_size',1024),int) or wr.get('batch_size',1024)<1:raise ValueError('win_replay.batch_size')
+            if not isinstance(wr.get('min_episodes',1),int) or wr.get('min_episodes',1)<1:raise ValueError('win_replay.min_episodes')
+            coef=wr.get('coefficient',0.25)
+            if not isinstance(coef,(int,float)) or not np.isfinite(coef) or coef<0:raise ValueError('win_replay.coefficient')
+            mbd=wr.get('min_boss_damage')
+            if mbd is not None and (not isinstance(mbd,(int,float)) or not np.isfinite(mbd) or not 0<=mbd<=1):raise ValueError('win_replay.min_boss_damage')
     if cfg.get('credit_assignment'):
         ca=cfg['credit_assignment']
         if ca=='seat_shared_room_reward_v1':
@@ -164,12 +177,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     else:
         # Runtime concurrency and the final update bound may change; optimization semantics may not.
         mutable={'workers','min_batch','batch_ms','updates'}
-        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates'}
+        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates','reward','win_replay'}
         if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
         if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
     if cfg['initialization']=='bot600_bc_from_random':
         origin=payload.get('provenance',{}).get('bc_origin')
-        if not origin or origin.get('rooms')!=600 or not origin.get('completed'):raise ValueError('Missing completed 600-room BC provenance')
+        if not origin or int(origin.get('rooms',0))<1 or not origin.get('completed'):raise ValueError('Missing completed BC provenance')
         provenance['bc_origin']=origin
     from .performance import configure_performance
     configure_performance(model,cfg)
@@ -178,6 +191,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     evaluation_pending=False if warm_restart else bool(payload['extra'].get('evaluation_pending'))
     repository_recipe=cfg.get('ppo_recipe')=='repository-normal-v1'
     bc_reference=None
+    replay_buffer=None
+    if repository_recipe and (cfg.get('win_replay') or {}).get('enabled'):
+        from .win_replay import WinReplayBuffer
+        replay_buffer=WinReplayBuffer.from_config(cfg['win_replay'],seed=cfg['seed']+rank)
+        if resume:
+            replay_buffer.load(output/'win_replay.pt')
     if repository_recipe:
         if best is not None:best=tuple(best)
         if cfg['reference_coefficient']>0:
@@ -383,7 +402,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     hidden_cleared=sum(bool(r.get('hidden_cleared')) for r in room_results if r.get('mode')==m))
                     for m in cfg['train_modes']}
                 progress(dict(phase='optimizing',update=number));start=time.perf_counter()
-                metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference)
+                if repository_recipe:
+                    metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference,replay_buffer=replay_buffer,room_results=local_results)
+                else:
+                    metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference)
                 if monitored:
                     changes=parameter_changes(model,before_parameters)
                     if update_cfg.get('critic_only') and any(changes[k]!=0 for k in ('actor','adapter','layout')):raise RuntimeError('Policy parameters changed during critic-only warmup')
@@ -403,6 +425,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     progress(dict(event='update',phase='updated',**metrics))
                     if (output/'last.pt').exists():shutil.copy2(output/'last.pt',output/'previous_update.pt')
                     save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance,evaluation_pending=needs_eval)
+                    if replay_buffer is not None and len(replay_buffer)>0:
+                        replay_buffer.save(output/'win_replay.pt')
                 if needs_eval:
                     score=evaluate(pool,number)
                     if best is None or score>best:

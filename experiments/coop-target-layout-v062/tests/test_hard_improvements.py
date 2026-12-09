@@ -1,0 +1,166 @@
+"""Unit tests for early LP penalty gating, boss damage scaling, Hard-win BC filtering, and win replay."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import torch
+
+from layout_rl.bc_select import filter_shards
+from layout_rl.experiment import validate_config
+from layout_rl.repository_ppo import reweight_rooms
+from layout_rl.win_replay import WinReplayBuffer
+
+
+def _base_cfg(**overrides):
+    cfg = dict(
+        schema='target-layout-training/1',
+        ppo_recipe='repository-normal-v1',
+        initialization='bot600_bc_from_random',
+        seed=123,
+        model=dict(d_model=64, n_heads=4, n_layers=2, dim_ff=128, dropout=0.0),
+        workers=4, min_batch=4, batch_ms=10, episodes_per_update=4,
+        updates=10, schedule_total_updates=10, run_until_plateau=False,
+        epochs=1, minibatch=8, microbatch=4, prepared_ppo=True,
+        learning_rates=dict(actor=1e-4, adapter=1e-4, layout=1e-4, critic=2e-4),
+        actor_lr_end=1e-5, critic_warmup_updates=1, critic_warmup_lr=2e-4,
+        critic_lr_mult=2.0, critic_lr_min=1e-5, clip_epsilon=0.2, target_kl=0.04,
+        kl_stop_mode='epoch', kl_estimator='squared_log_ratio',
+        reference_coefficient=0.0, reference_anneal_updates=10,
+        value_coefficient=0.5, entropy_coefficient=0.001, entropy_coefficient_end=0.0005,
+        strategic_entropy_multiplier=2.0, strategic_entropy_coefficient=0.0002,
+        strategic_entropy_coefficient_end=0.0001, max_grad_norm=0.5,
+        gradient_clip_mode='global', weight_decay=0.0, optimizer_eps=1e-8,
+        gae_lambda_intra=0.95,
+        train_modes=['mode_multi_normal', 'mode_multi_hard'],
+        train_probabilities=[0.5, 0.5],
+        train_seed_base=1, eval_modes=['mode_multi_hard'], eval_episodes_per_mode=1,
+        eval_seed=1, eval_every=10, eval_initial=False, prep_cap=20, bf16=False,
+        training_temperature=1.0, evaluation_temperature=0.0, break_cycles=False,
+        cuda_graphs=False, policy_backend='gpu_async',
+        credit_assignment='seat_local_plus_team_reward_v2',
+        local_penalty_divisor=1, own_lp_weight=0.5, minimum_available_ram_gib=1,
+        reward=dict(
+            prep_decision=-0.0005, round_progress=0.04, late_round_progress=0.10,
+            late_round_start=7, forced_prep=-0.25, repeat_state=-0.015,
+            lp_loss_fraction=-0.15, lp_loss_start_round=9, boss_damage=2.5,
+            victory=1.5, failure=-1.5, hidden_clear=0.5,
+            round_discount=0.97, round_gae_lambda=0.95,
+        ),
+        win_replay=dict(
+            enabled=True, capacity=16, modes=['mode_multi_hard'],
+            steps_per_update=2, batch_size=8, coefficient=0.25, min_episodes=1,
+        ),
+    )
+    cfg.update(overrides)
+    return cfg
+
+
+def _make_episode(mode='mode_multi_hard', victory=False, boss_dmg=0.6):
+    # Two transitions: early round 4 (loses LP) and late round 10 (loses LP, final)
+    ep = [
+        dict(
+            kind='economy', seat=0, round=4, phase='PREP', progress=3, done=False,
+            team_lp_loss_fraction=0.0, seat_lp_loss_fractions=[0.0, 0.0, 0.0, 0.0],
+            timeouts=0, repeat_states=0, timeouts_by_seat=[0, 0, 0, 0], repeat_states_by_seat=[0, 0, 0, 0],
+            a_type=0, old_log_prob=-0.5, value=0.0,
+        ),
+        dict(
+            kind='economy', seat=0, round=10, phase='PREP', progress=9, done=True,
+            team_lp_loss_fraction=0.25, seat_lp_loss_fractions=[0.4, 0.2, 0.2, 0.2],
+            timeouts=0, repeat_states=0, timeouts_by_seat=[0, 0, 0, 0], repeat_states_by_seat=[0, 0, 0, 0],
+            a_type=0, old_log_prob=-0.5, value=0.0,
+        ),
+    ]
+    res = dict(
+        mode=mode, victory=victory, rounds_passed=14 if victory else 13, hidden_cleared=0,
+        boss_damage_ratio=boss_dmg,
+        team_lp_loss_fraction=0.50, seat_lp_loss_fractions=[0.8, 0.4, 0.4, 0.4],
+        timeouts=0, repeat_states=0, timeouts_by_seat=[0, 0, 0, 0], repeat_states_by_seat=[0, 0, 0, 0],
+    )
+    return ep, res
+
+
+class TestHardImprovements(unittest.TestCase):
+    def test_validate_config_accepts_lp_start_and_win_replay(self):
+        cfg = _base_cfg()
+        validate_config(cfg)
+        bad = _base_cfg()
+        bad['reward']['lp_loss_start_round'] = 0
+        with self.assertRaises(ValueError):
+            validate_config(bad)
+
+    def test_early_lp_penalty_cancelled_and_boss_damage_scaled(self):
+        cfg = _base_cfg()
+        ep, res = _make_episode(victory=False, boss_dmg=0.6)
+        reweight_rooms([ep], [res], cfg)
+        # Transition 0: round=4, next progress=9 -> wait: progress=9 >= 9! Test pure early transition (round 4 -> progress 5)
+        ep2 = [
+            dict(ep[0], round=4, progress=3),
+            dict(ep[1], round=5, progress=4, done=False, team_lp_loss_fraction=0.25, seat_lp_loss_fractions=[0.4, 0.2, 0.2, 0.2]),
+            dict(ep[1], round=10, progress=9, done=True, team_lp_loss_fraction=0.25, seat_lp_loss_fractions=[0.4, 0.2, 0.2, 0.2]),
+        ]
+        reweight_rooms([ep2], [res], cfg)
+        # Round 4 -> 5 is < lp_loss_start_round (9): LP penalty must be 0
+        self.assertAlmostEqual(ep2[0]['reward_components']['lp'], 0.0, places=6)
+        self.assertAlmostEqual(ep2[0]['reward_components']['team_lp'], 0.0, places=6)
+        self.assertAlmostEqual(ep2[0]['reward_components']['own_lp'], 0.0, places=6)
+        # Round 10 -> terminal (13) is >= 9: LP penalty applies
+        self.assertLess(ep2[2]['reward_components']['lp'], 0.0)
+        # Boss damage reward = 2.5 * 0.6 = 1.5
+        self.assertAlmostEqual(ep2[2]['reward_components']['boss_damage'], 1.5, places=6)
+
+    def test_filter_shards_hard_wins_only_and_exclude_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            completed = [
+                dict(modeId='mode_multi_normal', seed=1, victory=True),
+                dict(modeId='mode_multi_normal', seed=2, victory=False),
+                dict(modeId='mode_multi_hard', seed=3, victory=True),
+                dict(modeId='mode_multi_hard', seed=4, victory=False),
+                dict(modeId='mode_multi_abyss', seed=5, victory=False),
+            ]
+            (d / 'completed_rooms.json').write_text(json.dumps(completed), encoding='utf-8')
+            shards = [dict(mode=c['modeId'], seed=c['seed'], path=f"{c['seed']}.pkl.gz", sha256='x') for c in completed]
+            kept = filter_shards(d, shards, hard_wins_only=True, exclude_modes=('mode_multi_abyss',))
+            self.assertEqual([(s['mode'], s['seed']) for s in kept], [
+                ('mode_multi_normal', 1),
+                ('mode_multi_normal', 2),
+                ('mode_multi_hard', 3),
+            ])
+
+    def test_win_replay_buffer_filtering_and_persistence(self):
+        buf = WinReplayBuffer(capacity=2, modes=('mode_multi_hard',), min_boss_damage=None, seed=7)
+        ep_loss, res_loss = _make_episode(mode='mode_multi_hard', victory=False, boss_dmg=0.8)
+        ep_norm, res_norm = _make_episode(mode='mode_multi_normal', victory=True, boss_dmg=1.0)
+        ep_win1, res_win1 = _make_episode(mode='mode_multi_hard', victory=True, boss_dmg=1.0)
+        ep_win2, res_win2 = _make_episode(mode='mode_multi_hard', victory=True, boss_dmg=1.0)
+        ep_win3, res_win3 = _make_episode(mode='mode_multi_hard', victory=True, boss_dmg=1.0)
+
+        rets = torch.linspace(0.0, 1.0, 10)
+        extracted = buf.extract_qualified(
+            [ep_loss, ep_norm, ep_win1, ep_win2, ep_win3],
+            [res_loss, res_norm, res_win1, res_win2, res_win3],
+            rets,
+        )
+        # Only the 3 Hard wins qualify
+        self.assertEqual(len(extracted), 3)
+        buf.add_extracted(extracted)
+        # Bounded by capacity=2
+        self.assertEqual(len(buf), 2)
+        self.assertEqual(buf.total_added, 3)
+        self.assertEqual(buf.num_transitions, 4)
+        sampled = buf.sample(6)
+        self.assertEqual(len(sampled), 6)
+        self.assertTrue(all('returns' in r and 'old_log_prob' not in r for r in sampled))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'win_replay.pt'
+            buf.save(p)
+            buf2 = WinReplayBuffer(capacity=2, modes=('mode_multi_hard',))
+            self.assertTrue(buf2.load(p))
+            self.assertEqual(len(buf2), 2)
+            self.assertEqual(buf2.total_added, 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

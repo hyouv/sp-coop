@@ -213,6 +213,7 @@ def reweight_rooms(episodes,results,cfg):
     divisor=cfg.get('local_penalty_divisor',1)
     own_lp_weight=float(cfg.get('own_lp_weight',0.5))
     team_lp_weight=1.0-own_lp_weight
+    lp_start_round=int(rw.get('lp_loss_start_round',1))
     boss_dmg_coef=float(rw.get('boss_damage',0.))
     hard_win_w=float(cfg.get('hard_win_policy_weight',1.))
     hard_boss_w=float(cfg.get('hard_boss_policy_weight',1.))
@@ -250,6 +251,8 @@ def reweight_rooms(episodes,results,cfg):
             delta=max(0,progress-tr['progress'])
             prog_r=progress_reward(tr['progress'],progress,rw)
             boss_r=(boss_dmg_coef*boss_dmg_ratio) if (final and boss_dmg_coef>0.) else 0.
+            eff_round=max(int(tr.get('round',0)),int(progress))
+            lp_scale=1.0 if eff_round>=lp_start_round else 0.0
             delta_team_lp=max(0.,float(nxt['team_lp_loss_fraction'])-float(tr['team_lp_loss_fraction']))
             aux_fields=dict(aux_victory=aux_victory,aux_rounds=aux_rounds,aux_boss_dmg=aux_boss_dmg,
                 aux_next_lp_loss=next_lp_map.get((tr.get('seat'),int(tr.get('round',0))),0.0))
@@ -264,7 +267,7 @@ def reweight_rooms(episodes,results,cfg):
                 delta_seat_lp=[max(0.,float(nxt['seat_lp_loss_fractions'][s])-float(tr['seat_lp_loss_fractions'][s])) for s in range(4)]
                 shared_components=dict(
                     progress=prog_r,
-                    team_lp=team_lp_weight*rw['lp_loss_fraction']*delta_team_lp,
+                    team_lp=lp_scale*team_lp_weight*rw['lp_loss_fraction']*delta_team_lp,
                     boss_damage=boss_r,
                     terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
                     hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
@@ -274,7 +277,7 @@ def reweight_rooms(episodes,results,cfg):
                         prep=(rw['prep_decision'] if (s==seat and tr['phase']=='PREP') else 0.)/divisor,
                         forced=rw['forced_prep']*delta_timeouts[s]/divisor,
                         repeat=rw['repeat_state']*delta_repeats[s]/divisor,
-                        own_lp=own_lp_weight*rw['lp_loss_fraction']*delta_seat_lp[s])
+                        own_lp=lp_scale*own_lp_weight*rw['lp_loss_fraction']*delta_seat_lp[s])
                     for s in range(4)]
                 seat_rewards=[sum(c.values()) for c in seat_components]
                 avg_private={k:sum(seat_components[s][k] for s in range(4))/4 for k in ('prep','forced','repeat','own_lp')}
@@ -293,7 +296,7 @@ def reweight_rooms(episodes,results,cfg):
                     progress=prog_r,
                     forced=rw['forced_prep']*max(0,nxt['timeouts']-tr['timeouts'])/divisor,
                     repeat=rw['repeat_state']*max(0,nxt['repeat_states']-tr['repeat_states'])/divisor,
-                    lp=rw['lp_loss_fraction']*delta_team_lp,
+                    lp=lp_scale*rw['lp_loss_fraction']*delta_team_lp,
                     boss_damage=boss_r,
                     terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
                     hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
@@ -388,13 +391,19 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
     return loss,dict(policy=policy,value=value,aux_loss=aux_loss,aux_victory_acc=aux_vic_acc,entropy=entropy,strategic_entropy=bonus,reference_penalty=anchor,kl=kl,clip_fraction=clipped)
 
 
-def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
+def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,replay_buffer=None,room_results=None):
     from .bc_batches import prepare_batch,evaluate_prepared,CudaBatchPrefetch
-    from .dist_utils import is_dist,get_world_size,all_reduce_scalar,all_reduce_grads
+    from .dist_utils import is_dist,get_world_size,all_reduce_scalar,all_reduce_grads,all_gather_object
     from stronghold_rl.model import amp_autocast
     import torch.distributed as dist
     ddp=is_dist();world_size=get_world_size()
     flat,adv,returns=advantages(episodes,cfg)
+    if replay_buffer is not None and room_results is not None:
+        extracted=replay_buffer.extract_qualified(episodes,room_results,returns)
+        if ddp:
+            gathered=all_gather_object(extracted)
+            extracted=[ep for shard in gathered for ep in shard]
+        replay_buffer.add_extracted(extracted)
     # Unbounded inventories must never be truncated to fit the selected batch.
     # Lower only the accumulation chunk when a rollout contains longer views.
     reference_tokens=cfg.get('performance',{}).get('reference_tokens_per_view')
@@ -514,6 +523,10 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
                 stop_before_next_epoch=exceeded and epoch+1<cfg['epochs']))
         if exceeded:break
     optimizer.zero_grad(set_to_none=True)
+    replay_metrics={}
+    if replay_buffer is not None and not cfg.get('critic_only'):
+        from .win_replay import replay_update
+        replay_metrics=replay_update(model,optimizer,groups,replay_buffer,cfg,device=device)
     summary={k:float(np.mean([m[k] for m in metrics])) for k in metrics[0]}
     oldvalues=torch.tensor([float(r['value']) for r in flat])
     if ddp:
@@ -549,5 +562,5 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None):
         optimizer_steps=len(metrics),logical_minibatch=cfg['minibatch'],microbatch=cfg['microbatch'],
         epochs_completed=len(epoch_stats),epochs_planned=cfg['epochs'],samples_processed=samples_proc,data_passes=len(epoch_stats),
         epoch_statistics=epoch_stats,early_stop=epoch_stats[-1]['stop_before_next_epoch'],target_kl=cfg['target_kl'],kl_stop_mode='epoch',
-        explained_variance=ev)
+        explained_variance=ev,**replay_metrics)
     return summary

@@ -70,9 +70,37 @@ def validate(model,paths,indices,stream,workers):
     return metrics.result()
 
 
-def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config=None,initial_checkpoint=None):
-    report=json.loads((dataset/'encoding-report.json').read_text());shards=report['shards'];paths=[r['path'] for r in shards]
-    if len(shards)!=600:raise ValueError('Expected 600 teacher rooms')
+def filter_shards(dataset,shards,*,hard_wins_only=False,exclude_modes=()):
+    excluded=set(exclude_modes or ())
+    if not hard_wins_only and not excluded:
+        return shards
+    victory_map={}
+    completed_path=Path(dataset)/'completed_rooms.json'
+    if hard_wins_only:
+        if not completed_path.is_file():
+            raise FileNotFoundError(f'Missing completed_rooms.json required for --hard-wins-only: {completed_path}')
+        for row in json.loads(completed_path.read_text(encoding='utf-8')):
+            victory_map[(row['modeId'],int(row['seed']))]=bool(row.get('victory'))
+    kept=[]
+    for shard in shards:
+        mode=shard['mode']
+        if mode in excluded:
+            continue
+        if hard_wins_only and mode=='mode_multi_hard':
+            key=(mode,int(shard['seed']))
+            if not victory_map.get(key,False):
+                continue
+        kept.append(shard)
+    if not kept:
+        raise ValueError('Shard filter left zero teacher rooms')
+    return kept
+
+
+def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config=None,initial_checkpoint=None,hard_wins_only=False,exclude_modes=()):
+    report=json.loads((dataset/'encoding-report.json').read_text());all_shards=report['shards']
+    if not hard_wins_only and not exclude_modes and len(all_shards)!=600:raise ValueError('Expected 600 teacher rooms')
+    shards=filter_shards(dataset,all_shards,hard_wins_only=hard_wins_only,exclude_modes=exclude_modes)
+    paths=[r['path'] for r in shards]
     for shard in shards:
         if digest(shard['path'])!=shard['sha256']:raise ValueError('Teacher shard changed')
     split=room_split(shards);catalog=get_catalog(DATA)
@@ -80,6 +108,7 @@ def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config
     aux_coef=float(ppo_cfg.get('aux_coefficient',0.25))
     bc_cfg=dict(ppo_cfg,learning_rates=dict(actor=1e-4,adapter=1e-4,critic=3e-4,layout=3e-4),weight_decay=.01,optimizer_eps=1e-5,
         bc=dict(epochs=epochs,minibatch=256,rooms_per_block=8,validation_ratio=.1,value_coefficient=.25,aux_coefficient=aux_coef,
+            hard_wins_only=bool(hard_wins_only),exclude_modes=list(exclude_modes or ()),
             selection='validation economy mean NLL + layout mean per-entity NLL',seed=20261204))
     steps=seen=0;first_epoch=1;first_block=0;best_score=float('inf');best_epoch=0
     if resume:
@@ -97,7 +126,8 @@ def train(dataset,output,ppo_cfg,epochs=10,workers=16,resume=False,export_config
         if payload['extra']['update']!=0 or payload['optimizer']['state']:raise ValueError('Untouched random initialization required')
         opt,groups=make_optimizer(model,bc_cfg)
         provenance=dict(source_check(),source_snapshot=source_snapshot(output),split=split,
-            bc_origin=dict(completed=False,rooms=600,training_rooms=split['training_rooms'],validation_rooms=split['validation_rooms'],
+            bc_origin=dict(completed=False,rooms=len(shards),training_rooms=split['training_rooms'],validation_rooms=split['validation_rooms'],
+                hard_wins_only=bool(hard_wins_only),exclude_modes=list(exclude_modes or ()),
                 dataset=str(dataset),encoding_report_sha256=digest(dataset/'encoding-report.json'),epochs=epochs,
                 initial_checkpoint=str(init_path),initial_sha256=digest(init_path)))
     atomic_json(output/'split.json',dict(split,training_rooms=[shards[i] for i in split['training_indices']],validation_rooms=[shards[i] for i in split['validation_indices']]))
@@ -173,9 +203,11 @@ def main():
     parser.add_argument('--epochs',type=int,default=10)
     parser.add_argument('--workers',type=int,default=16)
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--hard-wins-only',action='store_true')
+    parser.add_argument('--exclude-modes',nargs='*',default=[])
     args=parser.parse_args();configure(20261204)
     cfg=json.loads(args.config.read_text());validate_config(cfg)
-    train(args.dataset,args.output.resolve(),cfg,args.epochs,args.workers,args.resume,export_config=args.export_config,initial_checkpoint=args.initial)
+    train(args.dataset,args.output.resolve(),cfg,args.epochs,args.workers,args.resume,export_config=args.export_config,initial_checkpoint=args.initial,hard_wins_only=args.hard_wins_only,exclude_modes=tuple(args.exclude_modes))
 
 
 if __name__=='__main__':main()
