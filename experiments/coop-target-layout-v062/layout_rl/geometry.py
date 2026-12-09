@@ -27,9 +27,11 @@ class RangeGeometryTables:
     """Compact deduplicated lookup tables for O(1) CPU/GPU geometry features.
 
     table shape: [num_stages, 2 (is_boss), num_unique_ranges, 144 (36*4), 6] float32
+    coverage_table shape: [num_unique_ranges, 144 (36*4), 36] float32
     entity_range_idx shape: [num_entities] int64
     """
     table: np.ndarray
+    coverage_table: np.ndarray
     entity_range_idx: np.ndarray
     num_unique_ranges: int
 
@@ -131,6 +133,30 @@ def get_range_geometry(catalog, data_dir: Path | None = None) -> RangeGeometryTa
                         row[4] = (12.0 if a_cnt > 12 else float(a_cnt)) / 12.0
                         row[5] = self_path
 
-    result = RangeGeometryTables(table=table, entity_range_idx=entity_range_idx, num_unique_ranges=num_ranges)
+    coverage_table = np.zeros((num_ranges, 144, 36), dtype=np.float32)
+    for ridx in range(num_ranges):
+        pts = unique_grids[ridx]
+        cov_out = coverage_table[ridx]
+        for cell in range(36):
+            r, c = divmod(cell, 9)
+            for d_idx in range(4):
+                row_cov = cov_out[cell * 4 + d_idx]
+                for nr in range(max(0, r - 1), min(4, r + 2)):
+                    for nc in range(max(0, c - 1), min(9, c + 2)):
+                        if nr == r and nc == c:
+                            continue
+                        row_cov[nr * 9 + nc] = 0.5
+                for dr, dc in pts:
+                    rdr, rdc = rotate_offset(dr, dc, d_idx)
+                    tr, tc = r + rdr, c + rdc
+                    if 0 <= tr < 4 and 0 <= tc < 9 and not (tr == r and tc == c):
+                        row_cov[tr * 9 + tc] = 1.0
+
+    result = RangeGeometryTables(
+        table=table,
+        coverage_table=coverage_table,
+        entity_range_idx=entity_range_idx,
+        num_unique_ranges=num_ranges,
+    )
     _CACHE[cache_key] = result
     return result

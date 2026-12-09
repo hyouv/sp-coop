@@ -162,8 +162,10 @@ class TargetPolicy(CoopPolicy):
         self.catalog=catalog
         geom=get_range_geometry(catalog)
         self.register_buffer('range_geom_table',torch.from_numpy(geom.table),persistent=False)
+        self.register_buffer('range_cov_table',torch.from_numpy(geom.coverage_table),persistent=False)
         self.register_buffer('entity_range_idx',torch.from_numpy(geom.entity_range_idx),persistent=False)
         self._cpu_geom_table=geom.table
+        self._cpu_cov_table=geom.coverage_table
         self._cpu_entity_range_idx=geom.entity_range_idx
         self.cpu_layout_decode=True
         self._cpu_layout_cache=None
@@ -203,7 +205,7 @@ class TargetPolicy(CoopPolicy):
         logits=torch.cat((logits[:,:144]+occ_scores+geom_scores,logits[:,144:]),dim=1)
         return logits/scale
 
-    def _layout_step_update(self,unit,selected,active,keys,hidden,tile_occ,geom_step):
+    def _layout_step_update(self,unit,selected,active,keys,hidden,tile_occ,geom_step,range_idx):
         b=len(unit);ar=torch.arange(b,device=unit.device)
         placed=active&(selected!=STASH)
         cell=(selected//4).clamp_max(35)
@@ -216,7 +218,8 @@ class TargetPolicy(CoopPolicy):
         next_hidden=self.layout_gru(unit+sel_key,hidden)
         hidden=torch.where(active[:,None],next_hidden,hidden)
         occ_delta=self.layout_occ_proj(unit+self.layout_facing.weight[d_idx])*placed.unsqueeze(-1)
-        tile_occ=tile_occ.scatter_add(1,cell[:,None,None].expand(-1,1,self.layout_width),occ_delta[:,None,:])
+        cov=self.range_cov_table[range_idx,safe_sel].to(tile_occ.dtype)
+        tile_occ=tile_occ+cov.unsqueeze(-1)*occ_delta.unsqueeze(1)
         return hidden,tile_occ
 
     def _cpu_layout_weights(self):
@@ -303,7 +306,8 @@ class TargetPolicy(CoopPolicy):
                 next_hidden=torch._VF.gru_cell(units_cpu[:,step]+sel_key,hidden_cpu,w_ih,w_hh,b_ih,b_hh)
                 hidden_cpu=torch.where(active[:,None],next_hidden,hidden_cpu)
                 occ_delta=F.linear(units_cpu[:,step]+facing_w[d_idx],w_occ,b_occ)*placed.unsqueeze(-1)
-                tile_occ=tile_occ.scatter_add(1,cell[:,None,None].expand(-1,1,self.layout_width),occ_delta[:,None,:])
+                cov_cpu=torch.from_numpy(self._cpu_cov_table[r_idx,selected.clamp_max(143).numpy()])
+                tile_occ=tile_occ+cov_cpu.unsqueeze(-1)*occ_delta.unsqueeze(1)
                 step_lp_list=step_lp.tolist()
                 for i,choice in enumerate(selected.tolist()):
                     if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
@@ -360,7 +364,8 @@ class TargetPolicy(CoopPolicy):
                     else:cpu_mask[i,STASH]=True
                 mask=torch.from_numpy(cpu_mask).to(h.device)
                 unit=self.layout_unit(h32[ar,source]+self.entity_emb(entity)+self.layout_kind(kind))
-                geom_step=self.range_geom_table[stage_idx,is_boss,self.entity_range_idx[entity]]
+                r_idx=self.entity_range_idx[entity]
+                geom_step=self.range_geom_table[stage_idx,is_boss,r_idx]
                 logits=self._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
                 raw=logits.float().masked_fill(~mask,-1e9);logs=F.log_softmax(raw,-1)
                 if temperature==0:selected=raw.argmax(-1)
@@ -371,7 +376,7 @@ class TargetPolicy(CoopPolicy):
                 step_lp=logs.gather(1,selected[:,None]).squeeze(1)
                 lp+=step_lp*active
                 entropy+=-(logs*logs.exp()).sum(-1)*active
-                hidden,tile_occ=self._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
+                hidden,tile_occ=self._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step,r_idx)
                 step_lp_list=step_lp.cpu().tolist()
                 for i,choice in enumerate(selected.cpu().tolist()):
                     if not cpu_mask[i,choice]:raise FloatingPointError('Sampling selected a masked target')
@@ -408,13 +413,14 @@ class TargetPolicy(CoopPolicy):
                 for i,r in enumerate(records):
                     if step<lengths[i]:mask[i]=r['masks'][step].to(device)
                 unit=self.layout_unit(h32[ar,fields['source']]+self.entity_emb(fields['entity'])+self.layout_kind(fields['kind']))
-                geom_step=self.range_geom_table[stage_idx,is_boss,self.entity_range_idx[fields['entity']]]
+                r_idx=self.entity_range_idx[fields['entity']]
+                geom_step=self.range_geom_table[stage_idx,is_boss,r_idx]
                 logits=self._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
                 logs=F.log_softmax(logits.float().masked_fill(~mask,-1e9),-1)
                 selected=fields['choices']
                 if not mask.gather(1,selected[:,None]).all():raise ValueError('Stored layout choice violates its rollout mask')
                 lp=lp+logs.gather(1,selected[:,None]).squeeze(1)*active
                 entropy=entropy-(logs*logs.exp()).sum(-1)*active
-                hidden,tile_occ=self._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
+                hidden,tile_occ=self._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step,r_idx)
         # Zero-choice layouts still have a valid value loss and exactly zero policy log probability.
         return dict(log_prob=lp,entropy=entropy/torch.tensor(lengths,device=device).clamp_min(1),value=value)

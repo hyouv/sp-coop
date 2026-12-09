@@ -3,11 +3,15 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import numpy as np
 import torch
 
 from layout_rl.bc_select import filter_shards
 from layout_rl.experiment import validate_config
+from layout_rl.geometry import get_range_geometry
+from layout_rl.model import TargetPolicy
 from layout_rl.repository_ppo import reweight_rooms
+from layout_rl.runtime import Catalog, PolicyConfig
 from layout_rl.win_replay import WinReplayBuffer
 
 
@@ -164,6 +168,67 @@ class TestHardImprovements(unittest.TestCase):
             self.assertFalse(buf2.dirty)
             self.assertEqual(len(buf2), 2)
             self.assertEqual(buf2.total_added, 3)
+
+    def test_tile_occ_coverage_table_parity_and_gradient(self):
+        from layout_rl.inventory_codec import BOARD_OFFSET, N_TOKENS, N_CAT, N_CONT
+        catalog = Catalog.load()
+        geom = get_range_geometry(catalog)
+        self.assertEqual(geom.coverage_table.shape, (geom.num_unique_ranges, 144, 36))
+        # Self tile must always be 0.0; 3x3 neighbors at least 0.5; values in {0.0, 0.5, 1.0}
+        for cell in (0, 13, 35):
+            r, c = divmod(cell, 9)
+            row_cov = geom.coverage_table[0, cell * 4]
+            self.assertEqual(float(row_cov[cell]), 0.0)
+            for nr in range(max(0, r - 1), min(4, r + 2)):
+                for nc in range(max(0, c - 1), min(9, c + 2)):
+                    if nr == r and nc == c:
+                        continue
+                    self.assertGreaterEqual(float(row_cov[nr * 9 + nc]), 0.5)
+        self.assertTrue(set(np.unique(geom.coverage_table).tolist()).issubset({0.0, 0.5, 1.0}))
+        # At least one entity range has attack/heal tiles set to 1.0
+        self.assertEqual(float(geom.coverage_table.max()), 1.0)
+
+        torch.manual_seed(42)
+        model = TargetPolicy(catalog, PolicyConfig(d_model=32, n_heads=2, n_layers=1, dim_ff=64, dropout=0.0))
+        self.assertNotIn('range_cov_table', model.state_dict())
+
+        cat = torch.zeros((1, N_TOKENS, N_CAT), dtype=torch.long)
+        cont = torch.zeros((1, N_TOKENS, N_CONT), dtype=torch.float32)
+        valid = torch.ones((1, N_TOKENS), dtype=torch.bool)
+        chess_id = next(iter(catalog.chess_meta.keys()))
+        spec = {
+            'deployCap': 2, 'maxStash': 0,
+            'operators': [
+                {'uid': 1, 'id': chess_id, 'source': BOARD_OFFSET, 'tiles': [1] * 36},
+                {'uid': 2, 'id': chess_id, 'source': BOARD_OFFSET + 1, 'tiles': [1] * 36},
+            ],
+            'summons': [],
+        }
+
+        # 1. Even from zero-initialized layout_occ_proj (existing checkpoint state),
+        #    evaluate_layout must propagate non-zero gradient to layout_occ_proj.weight.
+        model.train()
+        with torch.no_grad():
+            out0 = model.act_layout(cat, cont, valid, [spec], [np.random.default_rng(1)], temperature=0.0, device='cpu', decode_on_cpu=False)
+        ev0 = model.evaluate_layout(cat, cont, valid, out0['records'])
+        model.zero_grad()
+        ev0['log_prob'].sum().backward()
+        self.assertIsNotNone(model.layout_occ_proj.weight.grad)
+        self.assertGreater(float(model.layout_occ_proj.weight.grad.abs().max()), 0.0)
+
+        # 2. With non-zero layout_occ_proj weights, CPU decode, tensor decode, and evaluate_layout must match.
+        with torch.no_grad():
+            torch.nn.init.normal_(model.layout_occ_proj.weight, std=0.2)
+            torch.nn.init.normal_(model.layout_occ_proj.bias, std=0.1)
+        model.eval()
+        with torch.no_grad():
+            out_cpu = model.act_layout(cat, cont, valid, [spec], [np.random.default_rng(7)], temperature=0.0, device='cpu', decode_on_cpu=True)
+            out_tns = model.act_layout(cat, cont, valid, [spec], [np.random.default_rng(7)], temperature=0.0, device='cpu', decode_on_cpu=False)
+            ev1 = model.evaluate_layout(cat, cont, valid, out_cpu['records'])
+        self.assertEqual(out_cpu['records'][0]['choices'], out_tns['records'][0]['choices'])
+        self.assertAlmostEqual(float(out_cpu['log_prob'][0]), float(out_tns['log_prob'][0]), places=5)
+        self.assertAlmostEqual(float(out_cpu['log_prob'][0]), float(ev1['log_prob'][0]), places=5)
+        self.assertAlmostEqual(float(out_cpu['entropy'][0]), float(out_tns['entropy'][0]), places=5)
 
 
 if __name__ == '__main__':

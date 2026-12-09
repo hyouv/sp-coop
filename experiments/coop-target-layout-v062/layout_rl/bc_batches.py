@@ -91,13 +91,14 @@ def evaluate_prepared(model,batch,*,compute_value=True):
                     units=model.layout_unit(h32[index[None,:],record['source']]+model.entity_emb(record['entity'])+model.layout_kind(record['kind']))
                     for step in range(steps):
                         active=record['active'][step];selected=record['choices'][step];unit=units[step]
-                        geom_step=model.range_geom_table[stage_idx,is_boss,model.entity_range_idx[record['entity'][step]]]
+                        r_idx=model.entity_range_idx[record['entity'][step]]
+                        geom_step=model.range_geom_table[stage_idx,is_boss,r_idx]
                         logits=model._layout_step_logits(torch.tanh(unit+hidden),keys,tile_occ,geom_step)
                         logs=F.log_softmax(logits.float().masked_fill(~record['masks'][step],-1e9),-1)
                         step_lp=logs.gather(1,selected[:,None]).squeeze(1)
                         lp=lp+step_lp*active;step_lps.append(step_lp)
                         entropy=entropy-(logs*logs.exp()).sum(-1)*active
-                        hidden,tile_occ=model._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step)
+                        hidden,tile_occ=model._layout_step_update(unit,selected,active,keys,hidden,tile_occ,geom_step,r_idx)
                 out=dict(log_prob=lp,entropy=entropy/record['lengths'].clamp_min(1),value=value)
             out['full_entropy']=out['entropy']
             layout_steps=dict(indices=indices.to(h.device),
