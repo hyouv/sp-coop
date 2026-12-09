@@ -110,7 +110,7 @@
     "round_gae_lambda": 0.95,
     "lp_loss_start_round": 9
   },
-  "notes": "v4 DDP-2 (GPU 0+1) 20-tier curriculum M12/M13/M14/M15 (15/45/30/10 -> 5/20/40/35) from u110 with Hard-93 win_replay.",
+  "notes": "v4 DDP-2 (GPU 0+1) 20-tier curriculum M12/M13/M14/M15 (15/45/30/10 -> 5/20/40/35) with win_replay disabled for faster updates.",
   "credit_assignment": "seat_local_plus_team_reward_v2",
   "local_penalty_divisor": 1,
   "own_lp_weight": 0.5,
@@ -137,7 +137,7 @@
   "reference_checkpoint": "runs/bot600_repr_v4_bc10_20261208/best.pt",
   "reference_sha256": "b28cb4ff2d4536f13afccea7a8b47b511764271950756613d57ac04f3ef34c6e",
   "win_replay": {
-    "enabled": true,
+    "enabled": false,
     "capacity": 160,
     "modes": [
       "mode_multi_hard"
