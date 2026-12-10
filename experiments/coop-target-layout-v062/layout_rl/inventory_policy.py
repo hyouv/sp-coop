@@ -218,10 +218,15 @@ def _sample_batch_masked(
     if deterministic or temperature <= 0.0:
         idx = logits_f.masked_fill(~safe_mask, -1e9).argmax(dim=-1)
     elif uniform is not None:
-        scaled = (logits_f / float(temperature)).masked_fill(~safe_mask, -1e9)
-        probs = F.softmax(scaled, dim=-1)
-        uniform = uniform.clamp(torch.finfo(torch.float32).eps, 1-torch.finfo(torch.float32).eps)
-        idx = (probs.cumsum(-1) < uniform[:, None]).sum(-1).clamp_max(logits.shape[-1]-1)
+        scaled = (logits_f / float(temperature)).masked_fill(~safe_mask, float("-inf"))
+        probs = F.softmax(scaled, dim=-1).masked_fill(~safe_mask, 0.0)
+        cdf = probs.cumsum(-1)
+        total = cdf[:, -1:].clamp_min(torch.finfo(torch.float32).tiny)
+        u = uniform.to(cdf.dtype).clamp(0.0, 1.0 - torch.finfo(torch.float32).eps)[:, None] * total
+        idx = (cdf <= u).sum(-1)
+        last_legal = (safe_mask.to(torch.int64) * torch.arange(logits.shape[-1], device=logits.device)).amax(dim=-1)
+        idx = torch.where(idx < logits.shape[-1], idx, last_legal)
+        idx = torch.where(safe_mask.gather(-1, idx.unsqueeze(-1)).squeeze(-1), idx, last_legal)
     elif abs(temperature - 1.0) < 1e-6:
         probs = log_probs.exp()
         idx = torch.multinomial(probs, num_samples=1).squeeze(-1)

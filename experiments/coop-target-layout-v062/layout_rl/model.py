@@ -291,9 +291,13 @@ class TargetPolicy(CoopPolicy):
                 raw=logits.masked_fill(~mask_cpu,-1e9);logs=F.log_softmax(raw,-1)
                 if temperature==0:selected=raw.argmax(-1)
                 else:
-                    probs=F.softmax((logits/temperature).masked_fill(~mask_cpu,-1e9),-1)
-                    uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],dtype=torch.float32).clamp(1e-7,1-1e-7)
-                    selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
+                    probs=F.softmax((logits/temperature).masked_fill(~mask_cpu,float('-inf')),-1).masked_fill(~mask_cpu,0.)
+                    cdf=probs.cumsum(-1);total=cdf[:,-1:].clamp_min(torch.finfo(torch.float32).tiny)
+                    uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],dtype=torch.float32).clamp(0.,1.-torch.finfo(torch.float32).eps)[:,None]*total
+                    selected=(cdf<=uniforms).sum(-1)
+                    last_legal=(mask_cpu.to(torch.int64)*torch.arange(145)).amax(-1)
+                    selected=torch.where(selected<145,selected,last_legal)
+                    selected=torch.where(mask_cpu.gather(1,selected[:,None]).squeeze(1),selected,last_legal)
                 step_lp=logs.gather(1,selected[:,None]).squeeze(1)
                 lp_cpu+=step_lp*active
                 ent_cpu+=-(logs*logs.exp()).sum(-1)*active
@@ -370,9 +374,13 @@ class TargetPolicy(CoopPolicy):
                 raw=logits.float().masked_fill(~mask,-1e9);logs=F.log_softmax(raw,-1)
                 if temperature==0:selected=raw.argmax(-1)
                 else:
-                    probs=F.softmax((logits.float()/temperature).masked_fill(~mask,-1e9),-1)
-                    uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],device=h.device,dtype=torch.float32).clamp(1e-7,1-1e-7)
-                    selected=(probs.cumsum(-1)<uniforms[:,None]).sum(-1).clamp_max(144)
+                    probs=F.softmax((logits.float()/temperature).masked_fill(~mask,float('-inf')),-1).masked_fill(~mask,0.)
+                    cdf=probs.cumsum(-1);total=cdf[:,-1:].clamp_min(torch.finfo(torch.float32).tiny)
+                    uniforms=torch.tensor([rng.random() if step<lengths[i] else .5 for i,rng in enumerate(rngs)],device=h.device,dtype=torch.float32).clamp(0.,1.-torch.finfo(torch.float32).eps)[:,None]*total
+                    selected=(cdf<=uniforms).sum(-1)
+                    last_legal=(mask.to(torch.int64)*torch.arange(145,device=h.device)).amax(-1)
+                    selected=torch.where(selected<145,selected,last_legal)
+                    selected=torch.where(mask.gather(1,selected[:,None]).squeeze(1),selected,last_legal)
                 step_lp=logs.gather(1,selected[:,None]).squeeze(1)
                 lp+=step_lp*active
                 entropy+=-(logs*logs.exp()).sum(-1)*active
