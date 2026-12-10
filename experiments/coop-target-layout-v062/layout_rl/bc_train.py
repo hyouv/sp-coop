@@ -32,8 +32,9 @@ def bc_objective(out,rows):
     value=F.mse_loss(out['value'],returns);parts['value_mse']=value
     return sum(terms)+.25*value,parts
 
-def train(dataset,output,ppo_cfg,epochs=2,resume=False,data_workers=8,prefetch_blocks=2):
+def train(dataset,output,ppo_cfg,epochs=2,resume=False,data_workers=8,prefetch_blocks=2,init_checkpoint=None):
     dataset=dataset.resolve();output=output.resolve()
+    init_ckpt=Path(init_checkpoint).resolve() if init_checkpoint else (ROOT/'initial/random-repr-v3.pt' if (ROOT/'initial/random-repr-v3.pt').exists() else ROOT/'initial/random-full-inventory.pt')
     report=json.loads((dataset/'encoding-report.json').read_text(encoding='utf-8'))
     if report['rooms']!=600 or len(report['shards'])!=600:raise ValueError('Exactly 600 encoded rooms are required')
     for shard in report['shards']:
@@ -42,7 +43,7 @@ def train(dataset,output,ppo_cfg,epochs=2,resume=False,data_workers=8,prefetch_b
     bc_cfg=dict(ppo_cfg,learning_rates={'actor':1e-4,'adapter':1e-4,'critic':3e-4,'layout':3e-4},
         bc=dict(epochs=epochs,minibatch=256,rooms_per_block=8,value_coefficient=.25,economy_weight=1.,layout_weight=1.,layout_loss='mean_per_entity',seed=20261203))
     provenance=source_check();origin=dict(completed=False,rooms=600,dataset=str(dataset),encoding_report_sha256=digest(dataset/'encoding-report.json'),
-        initial_checkpoint=str(ROOT/'initial/random-full-inventory.pt'),initial_sha256=digest(ROOT/'initial/random-full-inventory.pt'),epochs=epochs)
+        initial_checkpoint=str(init_ckpt),initial_sha256=digest(init_ckpt),epochs=epochs)
     catalog=get_catalog(DATA);steps=seen=0;first_epoch=1;first_block=0
     if resume:
         model,optimizer,groups,payload=load(output/'last.pt',catalog,'cuda',restore_rng=True)
@@ -53,7 +54,7 @@ def train(dataset,output,ppo_cfg,epochs=2,resume=False,data_workers=8,prefetch_b
             if digest(ROOT/name)!=sha:raise ValueError(f'BC source changed: {name}')
         state=provenance['bc_state'];first_epoch=state['epoch'];first_block=state['next_block'];steps=state['optimizer_steps'];seen=state['samples_seen']
     else:
-        model,_,_,payload=load(ROOT/'initial/random-full-inventory.pt',catalog,'cuda',restore_rng=True,variant=ppo_cfg.get('model_variant','team'))
+        model,_,_,payload=load(init_ckpt,catalog,'cuda',restore_rng=True,variant=ppo_cfg.get('model_variant','team'))
         model.configure_trainable('full')
         if payload['extra']['update']!=0 or payload['optimizer']['state']:raise ValueError('Expected untouched random initialization')
         optimizer,groups=make_optimizer(model,bc_cfg)
@@ -135,6 +136,6 @@ def train(dataset,output,ppo_cfg,epochs=2,resume=False,data_workers=8,prefetch_b
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--dataset',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
-    p.add_argument('--ppo-config',type=Path,default=ROOT/'config/bot600-ppo.json');p.add_argument('--epochs',type=int,default=2);p.add_argument('--resume',action='store_true');p.add_argument('--data-workers',type=int,default=8);p.add_argument('--prefetch-blocks',type=int,default=2);a=p.parse_args()
-    configure(20261203);train(a.dataset,a.output,json.loads(a.ppo_config.read_text(encoding='utf-8')),a.epochs,a.resume,a.data_workers,a.prefetch_blocks)
+    p.add_argument('--ppo-config',type=Path,default=ROOT/'config/bot600-ppo.json');p.add_argument('--init-checkpoint',type=Path,default=None);p.add_argument('--epochs',type=int,default=2);p.add_argument('--resume',action='store_true');p.add_argument('--data-workers',type=int,default=8);p.add_argument('--prefetch-blocks',type=int,default=2);a=p.parse_args()
+    configure(20261203);train(a.dataset,a.output,json.loads(a.ppo_config.read_text(encoding='utf-8')),a.epochs,a.resume,a.data_workers,a.prefetch_blocks,init_checkpoint=a.init_checkpoint)
 if __name__=='__main__':main()
