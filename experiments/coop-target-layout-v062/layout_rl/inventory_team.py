@@ -268,7 +268,7 @@ class CoopPolicy(StrongholdPolicyNet):
             critic=name.startswith(('critic_encoder.','critic_own_proj.','critic_team_proj.','critic_head.'))
             adapter=name.startswith(('team_encoder.','team_project.','team_attention.','team_out.','team_norm.','team_mid_'))
             legacy_value=name.startswith('value_head.')
-            want=not legacy_value and (critic or (stage!='critic' and adapter and self.variant=='team') or stage=='full')
+            want=not legacy_value and (not adapter or self.variant=='team') and (critic or (stage!='critic' and adapter) or stage=='full')
             if p.requires_grad!=want:
                 p.requires_grad_(want);changed=True
         if changed and self._compiled_encoder is not None and self._compile_config is not None:
