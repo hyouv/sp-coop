@@ -53,7 +53,8 @@ def train(dataset,output,ppo_cfg,epochs=2,resume=False,data_workers=8,prefetch_b
             if digest(ROOT/name)!=sha:raise ValueError(f'BC source changed: {name}')
         state=provenance['bc_state'];first_epoch=state['epoch'];first_block=state['next_block'];steps=state['optimizer_steps'];seen=state['samples_seen']
     else:
-        model,_,_,payload=load(ROOT/'initial/random-full-inventory.pt',catalog,'cuda',restore_rng=True)
+        model,_,_,payload=load(ROOT/'initial/random-full-inventory.pt',catalog,'cuda',restore_rng=True,variant=ppo_cfg.get('model_variant','team'))
+        model.configure_trainable('full')
         if payload['extra']['update']!=0 or payload['optimizer']['state']:raise ValueError('Expected untouched random initialization')
         optimizer,groups=make_optimizer(model,bc_cfg)
         provenance['source_snapshot']=source_snapshot(output)

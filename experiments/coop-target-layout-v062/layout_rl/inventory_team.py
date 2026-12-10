@@ -31,7 +31,11 @@ def encode_team_into(frame,catalog,cat,cont,valid,prep,*,own_encoded=None):
         if mate:
             coords[mate['playerId']]={int(u['uid']):u for u in mate['units']}
     for rel in range(4):
-        s=(seat+rel)%4;p=players[s];own=own_by_seat[s]
+        s=(seat+rel)%4
+        if s not in players or s not in own_by_seat:
+            valid[rel]=False
+            continue
+        p=players[s];own=own_by_seat[s]
         if rel==0 and own_encoded is not None:
             np.copyto(cat[0],own_encoded[0])
             np.copyto(cont[0],own_encoded[1])
@@ -121,9 +125,18 @@ class SmallTeamEncoder(nn.Module):
                 if 2<=i<8:y=y*(cat[:,:,i]>0).unsqueeze(-1)
                 x=x+y
         x=x+self.seat.weight.repeat(b,1).unsqueeze(1)
-        x=self.encoder(self.norm(x),src_key_padding_mask=~valid)
+        has_valid=valid.any(dim=-1)
+        pad_mask=~valid
+        if not has_valid.all():
+            pad_mask=pad_mask.clone()
+            pad_mask[~has_valid,0]=False
+        x=self.encoder(self.norm(x),src_key_padding_mask=pad_mask)
         q=self.queries.unsqueeze(0).expand(b*4,-1,-1)
-        pooled,_=self.pool(q,x,x,key_padding_mask=~valid,need_weights=False)
+        pooled,_=self.pool(q,x,x,key_padding_mask=pad_mask,need_weights=False)
+        if not has_valid.all():
+            mask_f=has_valid.to(x.dtype)
+            x=x*mask_f[:,None,None]
+            pooled=pooled*mask_f[:,None,None]
         pooled=self.cross_seat(pooled.reshape(b,16,self.width))
         return pooled,x.reshape(b,4,n,self.width)
 

@@ -16,7 +16,7 @@ def rng_state():
 
 def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pending=False):
     path=Path(path)
-    payload=dict(schema=SCHEMA,config=model.cfg.to_dict(),state_dict=model.state_dict(),optimizer=optimizer.state_dict(),
+    payload=dict(schema=SCHEMA,config=model.cfg.to_dict(),variant=getattr(model,'variant','team'),state_dict=model.state_dict(),optimizer=optimizer.state_dict(),
         training_config=cfg,extra=dict(update=update,best_score=best,initialization=cfg['initialization'],evaluation_pending=evaluation_pending),rng=rng_state(),
         observation_schema=OBS_SCHEMA,action_schema=ACT_SCHEMA,
         provenance=provenance or {})
@@ -24,12 +24,13 @@ def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pendi
     torch.save(payload,temp)
     os.replace(temp,path)
 
-def load(path,catalog,device='cuda',restore_rng=False,load_optimizer=True,optimizer_cfg=None):
+def load(path,catalog,device='cuda',restore_rng=False,load_optimizer=True,optimizer_cfg=None,variant=None):
     payload=torch.load(path,map_location='cpu',weights_only=False)
     if payload.get('schema')!=SCHEMA:raise ValueError('Only v3 representation target-layout checkpoints are compatible; old PPO resume is forbidden')
     if payload.get('action_schema')!=ACT_SCHEMA:raise ValueError('Action schema mismatch')
     if payload.get('observation_schema')!=OBS_SCHEMA:raise ValueError('Observation schema mismatch')
-    model=TargetPolicy(catalog,PolicyConfig.from_dict(payload['config'])).to(device)
+    model_variant=variant or payload.get('variant') or (payload.get('training_config') or {}).get('model_variant','team')
+    model=TargetPolicy(catalog,PolicyConfig.from_dict(payload['config']),variant=model_variant).to(device)
     model.load_state_dict(payload['state_dict'],strict=True)
     optimizer,groups=make_optimizer(model,optimizer_cfg if optimizer_cfg is not None else payload['training_config'])
     if load_optimizer:optimizer.load_state_dict(payload['optimizer'])

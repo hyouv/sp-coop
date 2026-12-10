@@ -56,7 +56,7 @@ def convert(path):
             raw=json.loads(line)
             if header is None:
                 header=raw
-                if raw.get('schema')!='bot-layout-demonstration/3' or raw.get('seats')!=4:raise ValueError('Unexpected teacher schema')
+                if raw.get('schema')!='bot-layout-demonstration/3' or raw.get('seats') not in (1,4):raise ValueError('Unexpected teacher schema')
                 continue
             if raw.get('terminal'):summary=raw;continue
             frame=raw['frame'];seat=frame['seat'];rnd=int(frame['pub'].get('round') or 0)
@@ -71,7 +71,7 @@ def convert(path):
                         dl=max(0.,prev_lp.get(ps,lp)-lp)/initial_lp[ps]
                         if 0<=ps<4:cum_seat_loss[ps]+=dl
                         td+=dl
-                cum_team_loss+=td/4.
+                cum_team_loss+=td/max(1,len(players))
             if rnd!=last_round:prep=[0]*4;last_round=rnd
             prev_lp=players
             enc=encode_frame(frame,catalog,prep_steps=prep[seat])
@@ -117,7 +117,7 @@ def convert(path):
                 dl=lp/initial_lp[ps]
                 if 0<=ps<4:term_seat_loss[ps]+=dl
                 td+=dl
-        term_team_loss+=td/4.
+        term_team_loss+=td/max(1,len(prev_lp))
     mode_id=header['modeId']
     if mode_id in ('mode_multi_hard','mode_multi_abyss'):
         bc_weight=2.5 if summary['victory'] else (1.25 if summary['roundsPassed']>=13 else (0.75 if summary['roundsPassed']>=11 else 0.25))

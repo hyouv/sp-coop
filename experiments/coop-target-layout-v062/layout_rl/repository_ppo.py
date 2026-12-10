@@ -223,6 +223,8 @@ def reweight_rooms(episodes,results,cfg):
         mode_id=str(result.get('mode') or '')
         is_hard_mode=mode_id in ('mode_multi_hard','mode_multi_abyss') or (
             mode_id.startswith('mode_multi_') and mode_id[11:].isdigit() and int(mode_id[11:])>=11
+        ) or (
+            mode_id.startswith('mode_single_') and mode_id[12:].isdigit() and int(mode_id[12:])>=9
         )
         if is_hard_mode and result.get('victory'):ep_pol_w=hard_win_w
         elif is_hard_mode and int(result.get('rounds_passed',0))>=13 and boss_dmg_ratio>=0.5:ep_pol_w=hard_boss_w

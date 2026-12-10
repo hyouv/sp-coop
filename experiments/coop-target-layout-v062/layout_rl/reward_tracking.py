@@ -22,7 +22,7 @@ class RewardTracker:
                 delta=max(0.,self.previous.get(s,lp)-lp)/self.initial[s]
                 if 0<=s<4:self.seat_loss_fractions[s]+=delta
                 total_delta+=delta
-        self.loss_fraction+=total_delta/4
+        self.loss_fraction+=total_delta/max(1,len(players))
 
     def observe(self,frame,*,decision=False,is_layout=False):
         rnd=int(frame['pub']['round'])

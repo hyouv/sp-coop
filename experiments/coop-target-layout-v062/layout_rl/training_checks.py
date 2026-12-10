@@ -139,7 +139,8 @@ def _shop_level_rates(results):
     for r in results or ():
         lvs=r.get('max_shop_levels_by_seat')
         if not lvs:continue
-        for lv in lvs:
+        n_seats=len(r.get('actions_by_seat') or ()) or len(lvs)
+        for lv in lvs[:n_seats]:
             total+=1
             if lv>=5:l5+=1
             if lv>=6:l6+=1
@@ -155,7 +156,9 @@ def format_update_summary(metrics,room_results=None):
     ro=metrics.get('rollout') or {}
     bm=ro.get('by_mode') or {}
     short={'mode_multi_funny':'F','mode_multi_normal':'N','mode_multi_hard':'H','mode_multi_abyss':'A'}
-    for _i in range(1,21):short[f'mode_multi_{_i}']=f'M{_i}'
+    for _i in range(1,21):
+        short[f'mode_multi_{_i}']=f'M{_i}'
+        short[f'mode_single_{_i}']=f'S{_i}'
     modes=' '.join(f"{short.get(m,m)}={d.get('wins',0)/max(1,d.get('games',0)):.3f}({d.get('wins',0)}/{d.get('games',0)})" for m,d in bm.items())
     l5,l6=_shop_level_rates(room_results)
     ep=(metrics.get('epoch_statistics') or [{}])[-1]
@@ -186,7 +189,7 @@ def format_validation_summary(stats,results=None):
     ts=time.strftime('%Y-%m-%d %H:%M:%S')
     u=int(stats.get('update',0))
     bm=stats.get('by_mode') or {}
-    modes=' '.join(f"{m.replace('mode_multi_','')}:{d.get('wins',0)}/{d.get('games',0)}" for m,d in bm.items())
+    modes=' '.join(f"{m.replace('mode_multi_','').replace('mode_single_','S')}:{d.get('wins',0)}/{d.get('games',0)}" for m,d in bm.items())
     l5,l6=_shop_level_rates(results)
     lay=stats.get('layout') or {}
     return (f"[{ts}] VAL u{u:03d} | wr={float(stats.get('win_rate',0.)):.4f} rnd={float(stats.get('avg_rounds',0.)):.2f} | "

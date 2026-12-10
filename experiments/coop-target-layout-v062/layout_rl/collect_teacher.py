@@ -22,16 +22,21 @@ def inspect_raw(path):
             if first is None:first=json.loads(line)
             last=line
     terminal=json.loads(last)
-    if first.get('schema')!='bot-layout-demonstration/3' or first.get('seats')!=4 or not terminal.get('terminal'):raise ValueError(f'Incomplete teacher room: {path}')
+    if first.get('schema')!='bot-layout-demonstration/3' or first.get('seats') not in (1,4) or not terminal.get('terminal'):raise ValueError(f'Incomplete teacher room: {path}')
     if terminal['examples']['unsupported']:raise ValueError(f"Unencodable teacher actions: {terminal['examples']['unsupported']}")
     return terminal
 def main():
     p=argparse.ArgumentParser();p.add_argument('--dataset',type=Path,required=True);p.add_argument('--workers',type=int,default=24)
-    p.add_argument('--mode-mix',choices=['default','v4'],default='default');p.add_argument('--rehearsal-hard',type=int,default=0)
+    p.add_argument('--mode-mix',choices=['default','v4','solo'],default='default');p.add_argument('--rehearsal-hard',type=int,default=0)
     a=p.parse_args()
     d=a.dataset.resolve();d.mkdir(parents=True,exist_ok=True)
     for name in ('raw','logs'): (d/name).mkdir(exist_ok=True)
-    if a.mode_mix=='v4':
+    if a.mode_mix=='solo':
+        solo_modes=[f'mode_single_{k}' for k in range(1,9)]
+        cases=[dict(mode=solo_modes[i%len(solo_modes)],seed=420200000+i,rehearsal=0) for i in range(600)]
+        mode_counts={m:sum(1 for c in cases if c['mode']==m) for m in solo_modes}
+        seats_count=1
+    elif a.mode_mix=='v4':
         cases=[]
         for i in range(600):
             if i%2==0:mode='mode_multi_normal';reh=0
@@ -41,9 +46,11 @@ def main():
         mode_counts={'mode_multi_normal':sum(1 for c in cases if c['mode']=='mode_multi_normal'),
                      'mode_multi_hard':sum(1 for c in cases if c['mode']=='mode_multi_hard'),
                      'mode_multi_abyss':sum(1 for c in cases if c['mode']=='mode_multi_abyss')}
+        seats_count=4
     else:
         cases=[dict(mode='mode_multi_hard' if i%5==4 else 'mode_multi_normal',seed=420000000+i) for i in range(600)]
         mode_counts={'mode_multi_normal':480,'mode_multi_hard':120}
+        seats_count=4
     quarantine=json.loads((d/'quarantined-cases.json').read_text(encoding='utf-8')) if (d/'quarantined-cases.json').exists() else []
     for excluded in quarantine:
         matches=[c for c in cases if c['mode']==excluded['mode'] and c['seed']==excluded['seed']]
@@ -51,7 +58,7 @@ def main():
         matches[0]['seed']=int(excluded['replacement_seed'])
     if len({(c['mode'],c['seed']) for c in cases})!=600:raise ValueError('Duplicate replacement seed')
     sources=[ROOT/'src/teacher_examples.mjs',ROOT/'src/teacher_context.mjs',ROOT/'src/inventory_view.mjs',ROOT/'src/bindings.mjs',ROOT/'src/layout_session.mjs',ROOT/'src/executor.mjs',ENGINE/'server/match/bot.js',ENGINE/'server/match/botBondGroups.js']
-    manifest=dict(schema='bot-layout-dataset/1',rooms=600,seats=4,modes=mode_counts,
+    manifest=dict(schema='bot-layout-dataset/1',rooms=600,seats=seats_count,modes=mode_counts,
         workers=a.workers,teacher='pinned-original-bot.js',bot_rehearsal=a.rehearsal_hard,turn_order='serial',cases=cases,
         source_sha256={str(x):sha(x) for x in sources})
     if quarantine:manifest['quarantined_cases']=quarantine

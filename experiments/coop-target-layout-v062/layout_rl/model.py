@@ -145,8 +145,8 @@ def decoded_plan(spec,rows,choices):
     return dict(operators=operators,summons=summons)
 
 class TargetPolicy(CoopPolicy):
-    def __init__(self,catalog,config=None):
-        super().__init__(catalog,config or PolicyConfig(d_model=384,n_heads=8,n_layers=8,dim_ff=1024,dropout=0),'team')
+    def __init__(self,catalog,config=None,variant='team'):
+        super().__init__(catalog,config or PolicyConfig(d_model=384,n_heads=8,n_layers=8,dim_ff=1024,dropout=0),variant)
         d=self.cfg.d_model;w=128
         self.layout_kind=nn.Embedding(2,d)
         self.layout_unit=nn.Linear(d,w)

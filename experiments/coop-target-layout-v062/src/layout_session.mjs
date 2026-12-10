@@ -236,7 +236,7 @@ export class LayoutSession extends RoomSession {
     if(ps.deployCount===0)this.layoutStats.empty_ready++;
     const result=this.match.handle(ps.playerId,{t:'g.ready',ready:true});
     if(!result?.ok)throw Error(`Ready after layout refused ${JSON.stringify(result)}`);
-    this.actionsBySeat[ps.seat]++;this.cursor=(ps.seat+1)%4;this.decision++;this.rejected.clear();
+    this.actionsBySeat[ps.seat]++;this.cursor=(ps.seat+1)%this.match.order.length;this.decision++;this.rejected.clear();
     const frame=this._next({seat:ps.seat,action:{t:'target_layout'},accepted:true});
     frame.layout_execution=layoutResult;return frame;
   }
