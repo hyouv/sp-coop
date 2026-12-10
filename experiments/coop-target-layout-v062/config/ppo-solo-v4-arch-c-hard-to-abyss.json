@@ -16,7 +16,7 @@
   ],
   "ppo_recipe": "repository-normal-v1",
   "initialization": "bot600_bc_from_random",
-  "seed": 20261216,
+  "seed": 20261217,
   "model": {
     "d_model": 384,
     "n_heads": 8,
@@ -70,6 +70,10 @@
   "optimizer_eps": 1e-08,
   "gae_lambda_intra": 0.95,
   "train_modes": [
+    "mode_single_5",
+    "mode_single_6",
+    "mode_single_7",
+    "mode_single_8",
     "mode_single_9",
     "mode_single_10",
     "mode_single_11",
@@ -84,20 +88,28 @@
     "mode_single_20"
   ],
   "train_probabilities": [
-    0.1417,
-    0.1417,
-    0.1417,
-    0.1417,
-    0.1416,
-    0.1416,
-    0.025,
-    0.025,
-    0.025,
-    0.025,
-    0.025,
-    0.025
+    0.0875,
+    0.0875,
+    0.0875,
+    0.0875,
+    0.0917,
+    0.0917,
+    0.0917,
+    0.0917,
+    0.0916,
+    0.0916,
+    0.0167,
+    0.0167,
+    0.0167,
+    0.0167,
+    0.0166,
+    0.0166
   ],
   "train_probabilities_end": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
     0.05,
     0.05,
     0.05,
@@ -112,11 +124,11 @@
     0.1166
   ],
   "train_probabilities_anneal_updates": 200,
-  "train_seed_base": 760000000,
+  "train_seed_base": 770000000,
   "eval_modes": [
+    "mode_single_8",
     "mode_single_10",
     "mode_single_14",
-    "mode_single_15",
     "mode_single_16",
     "mode_single_18",
     "mode_single_20"
@@ -150,7 +162,7 @@
     "round_gae_lambda": 0.95,
     "lp_loss_start_round": 1
   },
-  "notes": "Solo Model C (ban A+B: bands weakness/ursus/takecare/amiya/sarkazb/lethania, bonds ursusShip/lethaniaShip/preciShip): Hard->Abyss curriculum (85% Hard/15% Abyss -> 30% Hard/70% Abyss over 200u, 400u total ~7.5h) warm-restarted from solo_v4_arch_a_normal_20261210/best.pt.",
+  "notes": "Solo Model C v2 (ban A+B): Normal+Hard->Abyss curriculum (35% Normal S5-8 / 55% Hard S9-14 / 10% Abyss S15-20 -> 0% Normal / 30% Hard / 70% Abyss over 200u, 400u total ~7.5h) warm-restarted from solo_v4_arch_a_normal_20261210/best.pt.",
   "minimum_available_ram_gib": 4,
   "early_monitor_updates": 10,
   "early_eval_updates": [
