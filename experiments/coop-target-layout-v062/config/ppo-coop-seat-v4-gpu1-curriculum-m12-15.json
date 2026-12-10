@@ -10,9 +10,9 @@
     "dim_ff": 1024,
     "dropout": 0.0
   },
-  "workers": 48,
-  "min_batch": 32,
-  "batch_ms": 10,
+  "workers": 80,
+  "min_batch": 64,
+  "batch_ms": 15,
   "episodes_per_update": 240,
   "updates": 300,
   "schedule_total_updates": 300,
