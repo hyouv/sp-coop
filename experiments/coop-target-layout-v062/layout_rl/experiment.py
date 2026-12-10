@@ -374,8 +374,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     from .repository_ppo import configure_update,reweight_rooms
                     update_cfg=configure_update(model,optimizer,cfg,number)
                 monitored=number<=cfg.get('early_monitor_updates',0)
+                from .training_checks import memory_check,result_diagnostics,parameter_sample,parameter_changes,critic_check
                 if cfg.get('credit_assignment'):
-                    from .training_checks import memory_check,result_diagnostics,parameter_sample,parameter_changes,critic_check
                     memory_check(cfg)
                 before_parameters=parameter_sample(model) if monitored else None
                 rng=np.random.default_rng(cfg['seed']+number)
