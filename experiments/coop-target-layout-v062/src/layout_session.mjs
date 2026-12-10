@@ -9,6 +9,43 @@ const DIRS=['RIGHT','UP','LEFT','DOWN'];
 const DIR_TO_IDX={RIGHT:0,UP:1,LEFT:2,DOWN:3};
 const LOCAL_PREP_ACTIONS=new Set(['g.buy','g.sell','g.refresh','g.freeze','g.levelUp','g.equip','g.destroy','g.move']);
 const cells=Array.from({length:36},(_,i)=>[9+Math.floor(i/9),2+i%9]);
+function parseEnvSet(name) {
+  const raw=(process.env[name]||'').trim();
+  return new Set(raw?raw.split(',').map(s=>s.trim()).filter(Boolean):[]);
+}
+function cardHasBannedBond(ps,card,bannedBonds) {
+  if(!card||!bannedBonds.size)return false;
+  const cid=card.chessId||card.id;
+  if(!cid)return false;
+  if(card.kind&&card.kind!=='chess')return false;
+  const rec=ps.gd.chess(cid);
+  return Array.isArray(rec?.bonds)&&rec.bonds.some(b=>bannedBonds.has(b));
+}
+function applyActionBans(m,ps,own,phase,actions) {
+  const bannedBands=parseEnvSet('ARK_BAN_BANDS');
+  const bannedBonds=parseEnvSet('ARK_BAN_BONDS');
+  if(!bannedBands.size&&!bannedBonds.size)return actions;
+  let out=actions;
+  if(phase==='BAND_DRAFT'&&bannedBands.size) {
+    const legalBands=out.filter(a=>a.t==='g.band'&&!bannedBands.has(a.bandId));
+    if(legalBands.length)out=out.filter(a=>a.t!=='g.band'||!bannedBands.has(a.bandId));
+  }
+  if(bannedBonds.size) {
+    const slots=ps.shop?.slots||[];
+    out=out.filter(a=>{
+      if(a.t!=='g.buy')return true;
+      return !cardHasBannedBond(ps,slots[a.slot],bannedBonds);
+    });
+    if(phase==='SP_DRAFT'&&Array.isArray(m.sp?.cards)) {
+      const legalChoices=out.filter(a=>a.t==='g.choice'&&!cardHasBannedBond(ps,m.sp.cards[a.idx],bannedBonds));
+      if(legalChoices.length)out=out.filter(a=>a.t!=='g.choice'||!cardHasBannedBond(ps,m.sp.cards[a.idx],bannedBonds));
+    } else if(Array.isArray(own?.choice?.options)) {
+      const legalChoices=out.filter(a=>a.t==='g.choice'&&!cardHasBannedBond(ps,own.choice.options[a.idx],bannedBonds));
+      if(legalChoices.length)out=out.filter(a=>a.t!=='g.choice'||!cardHasBannedBond(ps,own.choice.options[a.idx],bannedBonds));
+    }
+  }
+  return out.length?out:actions;
+}
 
 function compactActions(actions) {
   const n=actions.length,out=new Array(n);
@@ -131,7 +168,8 @@ export class LayoutSession extends RoomSession {
     const own=fullOwn(ps);
     this.frame.own=own;
     const rawActions=actionsFor(m,ps,pub,own);
-    this.frame.actions=this.rejected.size?rawActions.filter(a=>!this.rejected.has(JSON.stringify(a))):rawActions;
+    const unrejected=this.rejected.size?rawActions.filter(a=>!this.rejected.has(JSON.stringify(a))):rawActions;
+    this.frame.actions=applyActionBans(m,ps,own,frame.phase,unrejected);
     frame.own=this.compact?compactOwn(own):own;
     frame.actions=this.frame.actions;
     frame.inventory_schema='full-engine-inventory/1';
