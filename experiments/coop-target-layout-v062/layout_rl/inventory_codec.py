@@ -1151,6 +1151,13 @@ def _fill_features_numpy(
             ms[28] = (2400.0 if tl > 2400.0 else tl) / 1200.0
         if has_hidden_round and tl >= 1200.0 and team_ctx["team_lp"] > 1.0:
             ms[29] = 1.0
+    team_lp_val = (
+        float(team_ctx["team_lp"])
+        if team_ctx is not None
+        else float(pub.get("teamLp") or 0.0)
+    )
+    if team_lp_val > 0.0:
+        ms[30] = team_lp_val / 120.0
 
     # ---- [3] BOSS token ----------------------------------------------------
     hidden_boss_id = pub.get("hiddenBossId")
