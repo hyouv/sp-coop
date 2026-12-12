@@ -121,3 +121,32 @@ test('layoutSpec orders operators by golden, tier, item count, then UID',t=>{
     assert.equal(macro.layout_spec.operators[g.ownerIndex].uid,g.ownerUid);
   }
 });
+
+test('the last drafter has no skip in either action representation',t=>{
+  const s=new LayoutSession({headless:false});t.after(()=>s.dispose());
+  let f=s.reset(81000001,'mode_multi_hard',0,true),turns=0;
+  for(let i=0;f.phase!=='PREP'&&i<30;i++) {
+    if(f.phase==='BAND_DRAFT'){
+      const canPass=turns++<3;
+      assert.equal(s.frame.actions.some(a=>a.t==='g.bandSkip'),canPass);
+      assert.equal(f.cactions.some(a=>a[0]===17),canPass);
+    }
+    f=s.step({decision_id:f.decision_id,policy_version:0,action_key:0});
+  }
+  assert.equal(turns,4);
+});
+
+test('sacrifice command feasibility follows the original engine plan without paying',async()=>{
+  const {feasibleAction}=await import('../src/layout_session.mjs');
+  const {data}=await import('../src/bindings.mjs');
+  const effectId='aceffect_band_94';
+  const ps={gd:{raw:data},command:{currentEffectId:effectId},lp:10};
+  const mate={lp:10};
+  const match={alivePlayers:()=>[ps,mate]};
+  ps.m=match;
+  const cmd={t:'g.command',effectId,target:{}};
+  assert.equal(feasibleAction(match,ps,cmd),false);
+  mate.lp=7;
+  assert.equal(feasibleAction(match,ps,cmd),true);
+  assert.equal(ps.lp,10);
+});

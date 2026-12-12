@@ -61,6 +61,9 @@ def prepare_batch(rows):
                 returns=torch.tensor([r['returns'] for r in rows],dtype=torch.float32),
                 bc_weight=torch.tensor([float(r.get('bc_weight',1.0)) for r in rows],dtype=torch.float32),
                 size=len(rows))
+    if 'personal_return' in rows[0]:
+        for key in ('personal_return','team_return'):
+            batch[key]=torch.tensor([r[key] for r in rows],dtype=torch.float32)
     has_aux=bool(rows) and all(k in r for r in rows for k in AUX_KEYS)
     batch['has_aux']=has_aux
     if has_aux:
@@ -109,6 +112,7 @@ def evaluate_prepared(model,batch,*,compute_value=True):
         outputs.append(out)
     merged={k:torch.cat([out[k] for out in outputs]).index_select(0,batch['restore']) for k in ('log_prob','entropy','full_entropy','value')}
     if compute_value:
+        if hasattr(model,'critic_personal'):merged['personal_value']=model.predict_personal_values()
         if hasattr(model,'predict_value_logits'):merged['value_logits']=model.predict_value_logits().clone()
         if hasattr(model,'predict_aux'):merged['aux_raw']=model.predict_aux(h_all[:,1])
     if layout_steps is not None:merged['layout_steps']=layout_steps

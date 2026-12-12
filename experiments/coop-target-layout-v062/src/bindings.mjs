@@ -6,6 +6,8 @@ export { data, revision, config, source, ALL_MODES, isSoloMode } from './solo_cu
 
 export const { actionsFor } = await moduleAt(SOURCE, 'coop_local/adapter/candidates.mjs');
 export const { pieceDir, tileKey, parseKey, inField } = await moduleAt(ENGINE, 'server/match/board.js');
+export const { commandSkill } = await moduleAt(ENGINE, 'server/match/bandCommands.js');
+export const { commandPlan } = await moduleAt(ENGINE, 'server/match/bandCommandEffects.js');
 
 // The pinned RoomSession imports a frozen mode list and dataset. Bind only
 // this session module to the extended context, then remove the Node hook.

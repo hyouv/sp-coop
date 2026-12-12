@@ -5,6 +5,7 @@ import torch
 import numpy as np
 from .model import TargetPolicy,PolicyConfig
 from .ppo import make_optimizer
+from .seat_credit import MODE_V3
 
 SCHEMA='target-layout-checkpoint/2'
 OBS_SCHEMA='five-variable-inventory-views+layout_flag+growth_geom/3'
@@ -31,7 +32,15 @@ def load(path,catalog,device='cuda',restore_rng=False,load_optimizer=True,optimi
     if payload.get('observation_schema')!=OBS_SCHEMA:raise ValueError('Observation schema mismatch')
     model_variant=variant or payload.get('variant') or (payload.get('training_config') or {}).get('model_variant','team')
     model=TargetPolicy(catalog,PolicyConfig.from_dict(payload['config']),variant=model_variant).to(device)
+    saved_dual=payload['training_config'].get('credit_assignment') == MODE_V3
+    if saved_dual:
+        if optimizer_cfg is not None and optimizer_cfg.get('credit_assignment') != MODE_V3:
+            raise ValueError('Cannot warm-restart a single critic from a dual critic')
+        model.enable_personal_critic()
     model.load_state_dict(payload['state_dict'],strict=True)
+    if optimizer_cfg is not None and optimizer_cfg.get('credit_assignment') == MODE_V3 and not saved_dual:
+        if load_optimizer:raise ValueError('Adding a personal critic requires a warm restart')
+        model.enable_personal_critic()
     optimizer,groups=make_optimizer(model,optimizer_cfg if optimizer_cfg is not None else payload['training_config'])
     if load_optimizer:optimizer.load_state_dict(payload['optimizer'])
     if restore_rng:

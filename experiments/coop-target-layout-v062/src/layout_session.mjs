@@ -1,4 +1,4 @@
-import { RoomSession, SOURCE, pieceDir, parseKey, tileKey,actionsFor } from './bindings.mjs';
+import { RoomSession, SOURCE, pieceDir, parseKey, tileKey,actionsFor,commandSkill,commandPlan } from './bindings.mjs';
 import {fullOwn} from './inventory_view.mjs';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -21,6 +21,17 @@ function cardHasBannedBond(ps,card,bannedBonds) {
   const rec=ps.gd.chess(cid);
   return Array.isArray(rec?.bonds)&&rec.bonds.some(b=>bannedBonds.has(b));
 }
+// Only this command plan is deterministic and needs no random draws or payment.
+export function feasibleAction(m,ps,action) {
+  if(action.t==='g.bandSkip')return !m.isSolo && m.draft.order.length-m.draft.idx>1;
+  if(action.t==='g.command') {
+    const skill=commandSkill(ps);
+    if(skill?.buffs[0]?.key==='skill_drop_hp_to_low_gain_coin')
+      return !!commandPlan(ps,skill,action.target||{},{});
+  }
+  return true;
+}
+
 function applyActionBans(m,ps,own,phase,actions,forceBand=null) {
   const bannedBands=parseEnvSet('ARK_BAN_BANDS');
   const bannedBonds=parseEnvSet('ARK_BAN_BONDS');
@@ -171,7 +182,7 @@ export class LayoutSession extends RoomSession {
     const pub=m.publicView(),ps=m.order[frame.seat];
     const own=fullOwn(ps);
     this.frame.own=own;
-    const rawActions=actionsFor(m,ps,pub,own);
+    const rawActions=actionsFor(m,ps,pub,own).filter(a=>feasibleAction(m,ps,a));
     const unrejected=this.rejected.size?rawActions.filter(a=>!this.rejected.has(JSON.stringify(a))):rawActions;
     this.frame.actions=applyActionBans(m,ps,own,frame.phase,unrejected,this.forceBand);
     frame.own=this.compact?compactOwn(own):own;

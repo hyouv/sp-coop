@@ -46,7 +46,9 @@ class CooperationTracker:
 def result_diagnostics(results,cfg):
     from .inventory_codec import ACTION_TYPES
     rw=cfg['reward'];divisor=cfg.get('local_penalty_divisor',1)
-    penalty_divisor=divisor*4 if cfg.get('credit_assignment')=='seat_local_plus_team_reward_v2' else divisor
+    from .seat_credit import MODE_V2, MODE_V3
+    dual=cfg.get('credit_assignment') == MODE_V3
+    penalty_divisor=divisor*4 if cfg.get('credit_assignment') in (MODE_V2,MODE_V3) else divisor
     components=Counter();bands=Counter();combos=Counter();actions=Counter();overlaps=[];lp_gaps=[]
     from .repository_ppo import progress_reward
     for result in results:
@@ -58,6 +60,8 @@ def result_diagnostics(results,cfg):
             lp=rw['lp_loss_fraction']*result.get('team_lp_loss_fraction',0),
             boss_damage=boss_r,
             terminal=rw['victory'] if result['victory'] else rw['failure'],hidden=rw['hidden_clear']*result['hidden_cleared']))
+        if dual:
+            components['personal_lp']+=rw['personal_lp_loss_fraction']*sum(result['personal_loss_fractions'])/4
         if result.get('seat_lp_loss_fractions'):
             fr=[float(x) for x in result['seat_lp_loss_fractions']]
             lp_gaps.append(max(fr)-min(fr))
@@ -85,7 +89,7 @@ def parameter_changes(model,before):
     changes={k:0. for k in ('actor','adapter','critic','layout')}
     for name,p in model.named_parameters():
         if name not in before:continue
-        group='layout' if name.startswith('layout_') else 'critic' if name.startswith(('critic_head.','critic_encoder.','critic_own_proj.','critic_team_proj.')) else 'adapter' if name.startswith('team_') else 'actor'
+        group='layout' if name.startswith('layout_') else 'critic' if name.startswith(('critic_head.','critic_personal.','critic_encoder.','critic_own_proj.','critic_team_proj.')) else 'adapter' if name.startswith('team_') else 'actor'
         changes[group]=max(changes[group],float((p.detach().flatten()[:64].float().cpu()-before[name]).abs().max()))
     return changes
 

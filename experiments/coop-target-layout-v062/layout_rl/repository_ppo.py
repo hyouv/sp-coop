@@ -11,6 +11,7 @@ from . import runtime
 from stronghold_rl.rollout import STRATEGIC_ACTION_TYPES as _BASE_STRATEGIC_ACTION_TYPES
 from .inventory_codec import TYPE_LEVEL_UP
 from .distributional import two_hot_loss, auxiliary_loss
+from .seat_credit import MODE_V3, round_targets
 
 STRATEGIC_ACTION_TYPES = _BASE_STRATEGIC_ACTION_TYPES | frozenset({TYPE_LEVEL_UP})
 
@@ -69,6 +70,10 @@ def advantages(episodes,cfg,*,distributed=True):
     for ep in episodes:
         if not ep or not ep[-1]['done']:raise ValueError('Only complete room trajectories are accepted')
         if any(t['done'] for t in ep[:-1]):raise ValueError('Terminal transition inside a room')
+        if cfg.get('credit_assignment') == MODE_V3:
+            ea,er=round_targets(ep,cfg)
+            flat.extend(ep);advs.extend(ea);returns.extend(er)
+            continue
         ea=[0.]*len(ep);er=[0.]*len(ep)
         if cfg.get('credit_assignment') in ('seat_shared_room_reward_v1','seat_local_plus_team_reward_v2'):
             from .seat_credit import project_episode
@@ -290,14 +295,18 @@ def reweight_rooms(episodes,results,cfg):
     In seat_local_plus_team_reward_v2, personal prep/forced/repeat penalties hit
     only the triggering seat (1x) and LP loss is split between own_lp_weight and
     team_lp_loss_fraction while progress, boss_damage, terminal, and hidden remain shared.
+    V3 separates team LP from personal combat losses before the boss LP merge.
     """
     if len(episodes)!=len(results):raise ValueError('Room/result pairing mismatch')
     rw=cfg['reward']
     credit_mode=cfg.get('credit_assignment')
-    is_v2=credit_mode=='seat_local_plus_team_reward_v2'
+    dual=credit_mode == MODE_V3
+    separate=dual or credit_mode=='seat_local_plus_team_reward_v2'
     divisor=cfg.get('local_penalty_divisor',1)
     own_lp_weight=float(cfg.get('own_lp_weight',0.5))
-    team_lp_weight=1.0-own_lp_weight
+    team_lp_weight=1. if dual else 1.0-own_lp_weight
+    personal_lp_coef=rw['personal_lp_loss_fraction'] if dual else own_lp_weight*rw['lp_loss_fraction']
+    lp_key='personal_loss_fractions' if dual else 'seat_lp_loss_fractions'
     lp_start_round=int(rw.get('lp_loss_start_round',1))
     boss_dmg_coef=float(rw.get('boss_damage',0.))
     hard_win_w=float(cfg.get('hard_win_policy_weight',1.))
@@ -307,8 +316,6 @@ def reweight_rooms(episodes,results,cfg):
         boss_dmg_ratio=max(0.,min(1.,float(result.get('boss_damage_ratio') or 0.)))
         mode_id=str(result.get('mode') or '')
         _bs=result.get('bands_by_seat') or ()
-        ep_band=str(_bs[0]) if _bs and _bs[0] else ''
-        ep_forced_band=bool(result.get('force_band'))
         is_hard_mode=mode_id in ('mode_multi_hard','mode_multi_abyss') or (
             mode_id.startswith('mode_multi_') and mode_id[11:].isdigit() and int(mode_id[11:])>=11
         ) or (
@@ -338,26 +345,29 @@ def reweight_rooms(episodes,results,cfg):
         mode_name=result.get('mode') or 'default'
         for i,tr in enumerate(ep):
             tr['mode']=mode_name
+            seat=tr.get('seat',0)
+            ep_band=str(_bs[seat] or '') if isinstance(seat,int) and 0 <= seat < len(_bs) else ''
+            ep_forced_band=bool(ep_band and result.get('force_band') == ep_band)
             final=i==len(ep)-1
             nxt=result if final else ep[i+1]
             progress=min(14,result['rounds_passed']) if final else nxt['progress']
             delta=max(0,progress-tr['progress'])
             prog_r=progress_reward(tr['progress'],progress,rw)
             boss_r=(boss_dmg_coef*boss_dmg_ratio) if (final and boss_dmg_coef>0.) else 0.
-            eff_round=max(int(tr.get('round',0)),int(progress))
+            eff_round=max(int(tr.get('round',1)),int(progress))
             lp_scale=1.0 if eff_round>=lp_start_round else 0.0
             delta_team_lp=max(0.,float(nxt['team_lp_loss_fraction'])-float(tr['team_lp_loss_fraction']))
             aux_fields=dict(aux_victory=aux_victory,aux_rounds=aux_rounds,aux_boss_dmg=aux_boss_dmg,
                 aux_next_lp_loss=next_lp_map.get((tr.get('seat'),int(tr.get('round',0))),0.0))
-            if is_v2:
+            if separate:
                 seat=tr.get('seat')
-                if seat not in (0,1,2,3):raise ValueError('seat_local_plus_team_reward_v2 requires an explicit seat in [0,3]')
+                if seat not in (0,1,2,3):raise ValueError('Separate rewards require an explicit seat in [0,3]')
                 for rec in (tr,nxt):
-                    for key in ('timeouts_by_seat','repeat_states_by_seat','seat_lp_loss_fractions'):
-                        if key not in rec or len(rec[key])!=4:raise ValueError(f'Missing 4-seat field {key} for v2 reward')
+                    for key in ('timeouts_by_seat','repeat_states_by_seat',lp_key):
+                        if key not in rec or len(rec[key])!=4:raise ValueError(f'Missing 4-seat field {key} for separate rewards')
                 delta_timeouts=[max(0,int(nxt['timeouts_by_seat'][s])-int(tr['timeouts_by_seat'][s])) for s in range(4)]
                 delta_repeats=[max(0,int(nxt['repeat_states_by_seat'][s])-int(tr['repeat_states_by_seat'][s])) for s in range(4)]
-                delta_seat_lp=[max(0.,float(nxt['seat_lp_loss_fractions'][s])-float(tr['seat_lp_loss_fractions'][s])) for s in range(4)]
+                delta_seat_lp=[max(0.,float(nxt[lp_key][s])-float(tr[lp_key][s])) for s in range(4)]
                 shared_components=dict(
                     progress=prog_r,
                     team_lp=lp_scale*team_lp_weight*rw['lp_loss_fraction']*delta_team_lp,
@@ -370,7 +380,7 @@ def reweight_rooms(episodes,results,cfg):
                         prep=(rw['prep_decision'] if (s==seat and tr['phase']=='PREP') else 0.)/divisor,
                         forced=rw['forced_prep']*delta_timeouts[s]/divisor,
                         repeat=rw['repeat_state']*delta_repeats[s]/divisor,
-                        own_lp=lp_scale*own_lp_weight*rw['lp_loss_fraction']*delta_seat_lp[s])
+                        own_lp=lp_scale*personal_lp_coef*delta_seat_lp[s])
                     for s in range(4)]
                 seat_rewards=[sum(c.values()) for c in seat_components]
                 avg_private={k:sum(seat_components[s][k] for s in range(4))/4 for k in ('prep','forced','repeat','own_lp')}
@@ -423,7 +433,11 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
     if check_finite and not torch.isfinite(raw).all():raise FloatingPointError('Nonfinite PPO ratio')
     logratio=raw.clamp(-20.,20.);ratio=logratio.exp();eps=cfg['clip_epsilon']
     kl=.5*logratio.square();clipped=(ratio.sub(1).abs()>eps).float()
-    if value_bins is not None and 'value_logits' in out:
+    if cfg.get('credit_assignment') == MODE_V3:
+        team_loss=two_hot_loss(out['value_logits'],batch['team_return'],value_bins)
+        personal_loss=F.mse_loss(out['personal_value'].float(),batch['personal_return'])
+        value=team_loss + personal_loss
+    elif value_bins is not None and 'value_logits' in out:
         value=two_hot_loss(out['value_logits'],returns,value_bins)
     else:
         value=F.mse_loss(out['value'],returns)
@@ -481,7 +495,10 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
     else:
         if cfg['reference_coefficient']>0 and ref is None:raise ValueError('Missing frozen reference probabilities')
         loss=policy+cfg['value_coefficient']*value+aux_coef*aux_loss-cfg['entropy_coefficient']*entropy-cfg['strategic_entropy_coefficient']*bonus-open_ent_coef*open_bonus+cfg['reference_coefficient']*anchor
-    return loss,dict(policy=policy,value=value,aux_loss=aux_loss,aux_victory_acc=aux_vic_acc,entropy=entropy,strategic_entropy=bonus,reference_penalty=anchor,kl=kl,clip_fraction=clipped)
+    parts={}
+    if cfg.get('credit_assignment') == MODE_V3:
+        parts.update(team_value_loss=team_loss,personal_value_loss=personal_loss)
+    return loss,dict(**parts,policy=policy,value=value,aux_loss=aux_loss,aux_victory_acc=aux_vic_acc,entropy=entropy,strategic_entropy=bonus,reference_penalty=anchor,kl=kl,clip_fraction=clipped)
 
 
 def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,replay_buffer=None,room_results=None):
@@ -520,6 +537,8 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,repl
         stream=_COPY_STREAMS[device]
     from contextlib import nullcontext
     metric_keys=('loss','policy','value','aux_loss','aux_victory_acc','entropy','strategic_entropy','reference_penalty','kl','clip_fraction')
+    if cfg.get('credit_assignment') == MODE_V3:
+        metric_keys+=('team_value_loss','personal_value_loss')
     group_names=list(groups)
     adv_device=adv.to(device);returns_device=returns.to(device)
     refs_device=refs.to(device) if refs is not None else None

@@ -170,6 +170,14 @@ class CoopPolicy(StrongholdPolicyNet):
         self._compiled_encoder=None
         self._compile_config=None
 
+    def enable_personal_critic(self):
+        # Scalar return for local penalties. Keep legacy state dicts and the team
+        # distribution unchanged, including the actor's initial output.
+        head=nn.Sequential(nn.Linear(512,256),nn.GELU(),nn.Linear(256,1))
+        nn.init.zeros_(head[-1].weight)
+        nn.init.zeros_(head[-1].bias)
+        self.critic_personal=head.to(self.critic_head[-1].weight)
+
     def enable_compiled_encoder(self,enabled=True,*,mode='default',dynamic=True):
         if not enabled or not torch.cuda.is_available():
             self._compiled_encoder=None;self._compile_config=None;return
@@ -220,40 +228,51 @@ class CoopPolicy(StrongholdPolicyNet):
             update,_=self.team_attention(self.team_norm(h),ctx,ctx,key_padding_mask=~ctx_valid,need_weights=False)
             h=h+self.team_out(update)
 
+        personal_value=None
         team_value=None
         team_value_logits=None
         if compute_value:
             cp,_=self.critic_encoder(tc,tf,tv)
             own_v=self.critic_own_proj(h[:,VALUE_CLS_IDX])
             team_v=self.critic_team_proj(cp)
-            team_value_logits=self.critic_head(torch.cat((own_v,team_v),dim=-1)).float()
+            features=torch.cat((own_v,team_v),dim=-1)
+            if hasattr(self,'critic_personal'):
+                personal_value=self.critic_personal(features).squeeze(-1).float()
+            team_value_logits=self.critic_head(features).float()
             team_value=expected_value(team_value_logits,self.value_bins)
-        return h,team_value,team_value_logits
+        return h,team_value,team_value_logits,personal_value
 
     def encode_tokens(self,cat_ids,cont_feats,valid_mask,*,compute_value=True):
         if cat_ids.shape[1]%5 or cat_ids.shape[1]<605:raise ValueError('Expected five inventory view blocks')
         n=cat_ids.shape[1]//5
         if self._compiled_encoder is not None and cat_ids.is_cuda and cat_ids.shape[0]>=2:
             if n==121:
-                h,team_value,team_value_logits=self._compiled_encoder(cat_ids,cont_feats,valid_mask,compute_value)
+                h,team_value,team_value_logits,personal_value=self._compiled_encoder(cat_ids,cont_feats,valid_mask,compute_value)
             elif n<=133:
                 pad=133-n;b=cat_ids.shape[0]
                 p_cat=nn.functional.pad(cat_ids.reshape(b,5,n,12),(0,0,0,pad)).reshape(b,5*133,12)
                 p_cont=nn.functional.pad(cont_feats.reshape(b,5,n,CONT_DIM),(0,0,0,pad)).reshape(b,5*133,CONT_DIM)
                 p_valid=nn.functional.pad(valid_mask.reshape(b,5,n),(0,pad),value=False).reshape(b,5*133)
-                h,team_value,team_value_logits=self._compiled_encoder(p_cat,p_cont,p_valid,compute_value)
+                h,team_value,team_value_logits,personal_value=self._compiled_encoder(p_cat,p_cont,p_valid,compute_value)
                 h=h[:,:n]
             else:
-                h,team_value,team_value_logits=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
+                h,team_value,team_value_logits,personal_value=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
         else:
-            h,team_value,team_value_logits=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
+            h,team_value,team_value_logits,personal_value=self._encode_tokens_and_value(cat_ids,cont_feats,valid_mask,compute_value)
+        self._personal_value=personal_value
         self._team_value=team_value
         self._team_value_logits=team_value_logits
         return h
 
     def predict_values(self,g_val):
         if self._team_value is None:raise RuntimeError('Critic must be evaluated with current team state')
+        if self._personal_value is not None:
+            return self._team_value + self._personal_value
         return self._team_value
+
+    def predict_personal_values(self):
+        if self._personal_value is None:raise RuntimeError('Personal critic was not evaluated')
+        return self._personal_value
 
     def predict_value_logits(self):
         if self._team_value_logits is None:raise RuntimeError('Critic logits require compute_value=True')
@@ -265,7 +284,7 @@ class CoopPolicy(StrongholdPolicyNet):
     def configure_trainable(self,stage):
         changed=False
         for name,p in self.named_parameters():
-            critic=name.startswith(('critic_encoder.','critic_own_proj.','critic_team_proj.','critic_head.'))
+            critic=name.startswith(('critic_encoder.','critic_own_proj.','critic_team_proj.','critic_head.','critic_personal.'))
             adapter=name.startswith(('team_encoder.','team_project.','team_attention.','team_out.','team_norm.','team_mid_'))
             legacy_value=name.startswith('value_head.')
             want=not legacy_value and (not adapter or self.variant=='team') and (critic or (stage!='critic' and adapter) or stage=='full')

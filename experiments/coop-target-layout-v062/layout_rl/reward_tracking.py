@@ -6,6 +6,8 @@ class RewardTracker:
     def __init__(self):
         self.initial={};self.previous={};self.round=None
         self.loss_fraction=0.;self.seat_loss_fractions=[0.,0.,0.,0.]
+        self.personal_loss_fractions=[0.,0.,0.,0.]
+        self.boss_round=None
         self.repeats=0;self.repeats_by_seat=[0,0,0,0];self.seen=set()
         self.max_shop_levels=[1,1,1,1]
 
@@ -20,12 +22,18 @@ class RewardTracker:
         for s,lp in players.items():
             if s in self.initial:
                 delta=max(0.,self.previous.get(s,lp)-lp)/self.initial[s]
-                if 0<=s<4:self.seat_loss_fractions[s]+=delta
+                if 0<=s<4:
+                    self.seat_loss_fractions[s]+=delta
+                    # At the boss LP is merged. Do not charge an individual for
+                    # the engine's redistribution of the remaining pool.
+                    if self.boss_round is None or self.round < self.boss_round:
+                        self.personal_loss_fractions[s]+=delta
                 total_delta+=delta
         self.loss_fraction+=total_delta/max(1,len(players))
 
     def observe(self,frame,*,decision=False,is_layout=False):
         rnd=int(frame['pub']['round'])
+        self.boss_round=frame['pub'].get('bossRound') or self.boss_round
         self._accrue_shop_levels(frame['pub']['players'])
         players={int(p['seat']):max(0.,float(p['lp'])) for p in frame['pub']['players']}
         for seat,lp in players.items():
@@ -47,6 +55,7 @@ class RewardTracker:
     def fields(self):
         return dict(repeat_states=self.repeats,repeat_states_by_seat=list(self.repeats_by_seat),
             team_lp_loss_fraction=self.loss_fraction,seat_lp_loss_fractions=list(self.seat_loss_fractions),
+            personal_loss_fractions=list(self.personal_loss_fractions),
             max_shop_levels_by_seat=list(self.max_shop_levels))
 
     def terminal(self,snapshot):

@@ -13,6 +13,7 @@ from itertools import count
 import numpy as np
 import torch
 from .runtime import ROOT,WORKSPACE,DATA
+from .seat_credit import MODE_V3
 from .model import TargetPolicy,PolicyConfig
 from .pool import LayoutPool
 from .ppo import make_optimizer,update,validate_kl_mode
@@ -100,6 +101,15 @@ def validate_config(cfg):
         if not np.isfinite(cfg['reference_coefficient']) or cfg['reference_coefficient']<0:raise ValueError('reference_coefficient')
     elif cfg.get('ppo_recipe') is not None:raise ValueError('Unknown PPO recipe')
     optional_reward={'late_round_progress','late_round_start','boss_damage','lp_loss_start_round'} if cfg.get('ppo_recipe')=='repository-normal-v1' else set()
+    if cfg.get('credit_assignment') == MODE_V3:
+        if (cfg.get('ppo_recipe') != 'repository-normal-v1' or cfg['policy_backend'] != 'gpu_async'
+                or cfg.get('model_variant','team') != 'team' or cfg.get('opening_return_mode') != 'gae'
+                or (cfg.get('win_replay') or {}).get('enabled') or 'own_lp_weight' in cfg):
+            raise ValueError('Round team/personal GAE requires on-policy team rollouts and independent LP coefficients')
+        expected.update(prep_decision=0.,round_progress=.03,late_round_progress=.05,
+                        lp_loss_fraction=-.10,personal_lp_loss_fraction=-.30)
+        if any(cfg.get(k,1.)!=1. for k in ('hard_win_policy_weight','hard_boss_policy_weight')):
+            raise ValueError('Outcome weighting is disabled for round team/personal GAE')
     rw=cfg['reward']
     if any(rw.get(k)!=v for k,v in expected.items()) or any(k not in expected and k not in optional_reward for k in rw):
         raise ValueError('Reward changes require an explicit collector/GAE implementation change')
@@ -123,7 +133,7 @@ def validate_config(cfg):
         ca=cfg['credit_assignment']
         if ca=='seat_shared_room_reward_v1':
             if cfg.get('local_penalty_divisor')!=4:raise ValueError('Unsupported multiplayer credit/reward scale')
-        elif ca=='seat_local_plus_team_reward_v2':
+        elif ca in ('seat_local_plus_team_reward_v2', MODE_V3):
             if cfg.get('local_penalty_divisor',1)!=1:raise ValueError('seat_local_plus_team_reward_v2 requires local_penalty_divisor=1')
             own_lp_weight=cfg.get('own_lp_weight',0.5)
             if not isinstance(own_lp_weight,(int,float)) or not np.isfinite(own_lp_weight) or not 0<=own_lp_weight<=1:
@@ -137,7 +147,9 @@ def prepare(cfg,path,device):
     provenance=source_check();path=Path(path)
     if path.exists():raise FileExistsError(path)
     path.parent.mkdir(parents=True,exist_ok=True)
-    model=TargetPolicy(get_catalog(DATA),PolicyConfig.from_dict(cfg['model']),variant=cfg.get('model_variant','team'));model.randomize_all();model.to(device)
+    model=TargetPolicy(get_catalog(DATA),PolicyConfig.from_dict(cfg['model']),variant=cfg.get('model_variant','team'))
+    if cfg.get('credit_assignment') == MODE_V3:model.enable_personal_critic()
+    model.randomize_all();model.to(device)
     optimizer,_=make_optimizer(model,cfg)
     save(path,model,optimizer,cfg,0,None,provenance=provenance)
     report=dict(status='prepared_paused',initialization='random_all',seed=cfg['seed'],checkpoint=str(path.resolve()),sha256=digest(path),
@@ -216,7 +228,11 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
             # Model construction must not advance the learner's checkpoint RNG stream.
             with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.startswith('cuda') else []):
                 ref_payload=torch.load(reference_path,map_location='cpu',weights_only=False)
-                bc_reference=TargetPolicy(get_catalog(DATA),PolicyConfig.from_dict(ref_payload['config'])).to(device)
+                bc_reference=TargetPolicy(get_catalog(DATA),PolicyConfig.from_dict(ref_payload['config']),
+                    variant=ref_payload.get('variant','team'))
+                if ref_payload.get('training_config',{}).get('credit_assignment') == MODE_V3:
+                    bc_reference.enable_personal_critic()
+                bc_reference.to(device)
                 bc_reference.load_state_dict(ref_payload['state_dict'],strict=True)
                 configure_performance(bc_reference,cfg)
                 bc_reference.requires_grad_(False);bc_reference.eval()

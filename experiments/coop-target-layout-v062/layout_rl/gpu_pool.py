@@ -96,6 +96,11 @@ class AsyncGPUPool(LayoutPool):
             with amp_autocast(device,bf16):
                 h=model.encode_tokens(cat,cont,valid,compute_value=compute_value)
                 values=model.predict_values(h[:,1]).clone() if compute_value else h.new_zeros(len(h),dtype=torch.float32)
+            if compute_value and hasattr(model,'critic_personal'):
+                # Attach before either decoder runs, including deferred CPU layouts.
+                personal=model.predict_personal_values().tolist()
+                for (meta,_,_),value in zip(batch['observations'],personal):
+                    meta['personal_value']=value
             for branch in batch['branches']:
                 indices=branch['indices'];ix=torch.tensor(indices,device=device)
                 specs=[batch['observations'][i][1] for i in indices]
