@@ -1,0 +1,105 @@
+{
+  "schema": "target-layout-distill/1",
+  "model_variant": "solo",
+  "initialization": "distill_abcd_from_a_normal",
+  "seed": 20261212,
+  "teacher_device": "cuda:0",
+  "student_device": "cuda:1",
+  "bf16": true,
+  "init_checkpoint": "/data/exp/arkTrainer-git/experiments/coop-target-layout-v062/runs/solo_v4_arch_a_normal_20261210/best.pt",
+  "teachers": [
+    {
+      "name": "A",
+      "band": "band_weakness",
+      "checkpoint": "/data/exp/arkTrainer-git/experiments/coop-target-layout-v062/runs/archive/solo_v4_arch_a_abyss_20261210_v1/best.pt"
+    },
+    {
+      "name": "B",
+      "band": "band_bonus",
+      "checkpoint": "/data/exp/arkTrainer-git/experiments/coop-target-layout-v062/runs/solo_v4_arch_b_hard_to_abyss_20261210/best.pt"
+    },
+    {
+      "name": "C",
+      "band": "band_ioleta",
+      "checkpoint": "/data/exp/arkTrainer-git/experiments/coop-target-layout-v062/runs/solo_v4_arch_c_hard_to_abyss_20261211/best.pt"
+    },
+    {
+      "name": "D",
+      "band": "band_siracusa",
+      "checkpoint": "/data/exp/arkTrainer-git/experiments/coop-target-layout-v062/runs/solo_v4_arch_d_hard_to_abyss_20261212/best.pt"
+    }
+  ],
+  "workers": 64,
+  "min_batch": 48,
+  "batch_ms": 12,
+  "prep_cap": 80,
+  "seeds_per_wave": 24,
+  "train_seed_base": 880000000,
+  "train_modes": [
+    "mode_single_10",
+    "mode_single_14",
+    "mode_single_15",
+    "mode_single_16",
+    "mode_single_18",
+    "mode_single_20"
+  ],
+  "train_probabilities": [
+    0.10,
+    0.15,
+    0.15,
+    0.20,
+    0.20,
+    0.20
+  ],
+  "eval_modes": [
+    "mode_single_10",
+    "mode_single_14",
+    "mode_single_15",
+    "mode_single_16",
+    "mode_single_18",
+    "mode_single_20"
+  ],
+  "eval_episodes_per_mode": 16,
+  "eval_seed": 2600000,
+  "eval_initial": true,
+  "buffer_capacity_per_teacher": 100000,
+  "draft_buffer_capacity": 20000,
+  "min_buffer_per_teacher": 2048,
+  "min_draft_buffer": 16,
+  "batch_per_teacher": 128,
+  "draft_batch_size": 64,
+  "total_steps": 4000,
+  "log_every_steps": 50,
+  "val_every_steps": 250,
+  "save_every_steps": 250,
+  "kl_temperature": 1.0,
+  "draft_loss_weight": 1.5,
+  "draft_ce_mix": 0.1,
+  "layout_loss_weight": 1.5,
+  "value_loss_weight": 0.5,
+  "aux_loss_weight": 0.25,
+  "learning_rates": {
+    "actor": 1.0e-04,
+    "adapter": 1.0e-04,
+    "layout": 2.0e-04,
+    "critic": 2.0e-04
+  },
+  "lr_end_scale": 0.1,
+  "weight_decay": 0.0001,
+  "optimizer_eps": 1e-08,
+  "max_grad_norm": 0.5,
+  "reward": {
+    "prep_decision": -0.0005,
+    "round_progress": 0.04,
+    "late_round_progress": 0.1,
+    "late_round_start": 7,
+    "forced_prep": -0.25,
+    "repeat_state": -0.015,
+    "lp_loss_fraction": -0.15,
+    "boss_damage": 2.0,
+    "victory": 1.5,
+    "failure": -1.5,
+    "hidden_clear": 0.5
+  },
+  "notes": "Dual-GPU streaming distillation (GPU 0 teachers A/B/C/D -> GPU 1 student M0): highest-PPO-score winning teacher for BAND_DRAFT, all winning trajectories in 25%x4 balanced per-teacher ring buffers for in-game Soft-KL + Value + Aux."
+}

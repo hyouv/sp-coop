@@ -45,6 +45,9 @@ def validate_config(cfg):
     validate_kl_mode(cfg)
     if cfg.get('schema')!='target-layout-training/1' or cfg.get('initialization') not in ('random_all','bot600_bc_from_random'):raise ValueError('Unsupported initialization lineage')
     if cfg.get('model_variant','team') not in ('team','solo'):raise ValueError('Unsupported model_variant')
+    for k in ('ban_bands','ban_bonds'):
+        if cfg.get(k) is not None:
+            if not isinstance(cfg[k],list) or any(not isinstance(x,str) or not x.strip() for x in cfg[k]):raise ValueError(k)
     if cfg['training_temperature']!=1 or cfg['break_cycles'] or cfg['cuda_graphs']:raise ValueError('Unsupported sampling or execution change')
     if cfg['model']['dropout']!=0:raise ValueError('PPO probability recomputation requires dropout=0')
     if len(cfg['train_modes'])!=len(cfg['train_probabilities']) or any(not np.isfinite(p) or p<0 for p in cfg['train_probabilities']) or not np.isclose(sum(cfg['train_probabilities']),1):raise ValueError('Invalid training mixture')
@@ -178,7 +181,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     else:
         # Runtime concurrency and the final update bound may change; optimization semantics may not.
         mutable={'workers','min_batch','batch_ms','updates'}
-        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates','reward','win_replay','learning_rates','actor_lr_end','own_lp_weight','model_variant'}
+        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates','reward','win_replay','learning_rates','actor_lr_end','own_lp_weight','model_variant','ban_bands','ban_bonds'}
         if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
         if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
     if cfg['initialization']=='bot600_bc_from_random':
@@ -293,6 +296,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     progress(dict(phase='starting',first_update=first,initialization=cfg['initialization'],world_size=world_size,effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
     if cfg.get('engine_patch')=='pegasus-addition-v1':os.environ['ARK_ENGINE_PEGASUS_FIX']='1'
     else:os.environ.pop('ARK_ENGINE_PEGASUS_FIX',None)
+    ban_bands=[str(x).strip() for x in (cfg.get('ban_bands') or ()) if str(x).strip()]
+    ban_bonds=[str(x).strip() for x in (cfg.get('ban_bonds') or ()) if str(x).strip()]
+    if ban_bands:os.environ['ARK_BAN_BANDS']=','.join(ban_bands)
+    else:os.environ.pop('ARK_BAN_BANDS',None)
+    if ban_bonds:os.environ['ARK_BAN_BONDS']=','.join(ban_bonds)
+    else:os.environ.pop('ARK_BAN_BONDS',None)
     Pool=LayoutPool
     if cfg.get('policy_backend')=='cpu_local_fp32':
         from .cpu_pool import CPUActorPool

@@ -1,0 +1,710 @@
+"""Dual-GPU streaming multi-teacher distillation (GPU 0 teachers -> GPU 1 student).
+
+For each paired seed wave on GPU 0:
+  - All 4 frozen solo teachers (A, B, C, D) play the exact same seeds (unbanned).
+  - BAND_DRAFT supervision: only the highest-PPO-score WINNING teacher's BAND_DRAFT step
+    enters `buf_draft`.
+  - In-game supervision (phase != BAND_DRAFT): every WINNING teacher's full trajectory
+    (economy + layout) enters its own per-teacher ring buffer (`buf_A`, `buf_B`, `buf_C`, `buf_D`).
+
+On GPU 1:
+  - Draws strictly balanced minibatches (25% A + 25% B + 25% C + 25% D) from the 4 in-game
+    buffers plus a dedicated `buf_draft` batch for opening strategy selection.
+  - Computes full masked Soft-KL over economy sub-heads, layout per-operator steps,
+    51-bin distributional value logits, and MSE on auxiliary predictions against frozen
+    bf16 teacher copies on GPU 1.
+  - Periodically evaluates the student on GPU 0 and saves standard `checkpoint.save`
+    checkpoints (`last.pt`, `best.pt`) directly compatible with PPO warm-restart.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, deque
+import json
+import math
+import os
+from pathlib import Path
+import random
+import threading
+import time
+from typing import Any
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from .runtime import ROOT, DATA
+from .checkpoint import load, save
+from .gpu_pool import AsyncGPUPool
+from .inventory_codec import NO_ARG, NUM_SUB_OPTS, POLICY_CLS_IDX, TYPE_EQUIP, VALUE_CLS_IDX
+from .model import STASH, _fp32_layout_ctx
+from .observation import pack_observations, pad_pointer_mask
+from .ppo import ACTION_KEYS, MASK_KEYS, make_optimizer
+from .repository_ppo import progress_reward
+from .rollout_storage import pack_rollout_observation, row_observation
+from stronghold_rl.catalog import get_catalog
+from stronghold_rl.model import amp_autocast
+
+
+def ppo_episode_score(result: dict[str, Any], rw: dict[str, Any]) -> float:
+    """Exact closed-form undiscounted PPO episode reward matching repository_ppo.py."""
+    prog = progress_reward(0, min(14, int(result["rounds_passed"])), rw)
+    prep = float(rw["prep_decision"]) * int(result.get("prep_decisions", 0))
+    forced = float(rw["forced_prep"]) * int(result.get("timeouts", 0))
+    rep = float(rw["repeat_state"]) * int(result.get("repeat_states", 0))
+    lp = float(rw["lp_loss_fraction"]) * float(result.get("team_lp_loss_fraction", 0.0))
+    bd = max(0.0, min(1.0, float(result.get("boss_damage_ratio") or 0.0)))
+    boss = float(rw.get("boss_damage", 0.0)) * bd
+    term = float(rw["victory"]) if result.get("victory") else float(rw["failure"])
+    hid = float(rw["hidden_clear"]) * int(result.get("hidden_cleared", 0))
+    return prog + prep + forced + rep + lp + boss + term + hid
+
+
+def compact_distill_row(row: dict[str, Any], teacher_id: int) -> dict[str, Any]:
+    """Compress a rollout row for low-RAM ring-buffer storage."""
+    cat, cont, valid = row_observation(row)
+    packed_obs = pack_rollout_observation(cat, cont, valid)
+    item: dict[str, Any] = {
+        "kind": row["kind"],
+        "phase": row.get("phase", "PREP"),
+        "teacher_id": teacher_id,
+        "packed_observation": packed_obs,
+    }
+    if row["kind"] == "layout":
+        rec = row["layout"]
+        item["layout"] = {
+            "choices": list(rec["choices"]),
+            "source": list(rec["source"]),
+            "entity": list(rec["entity"]),
+            "kind": list(rec["kind"]),
+            "masks": [m.to(torch.bool).cpu() for m in rec["masks"]],
+        }
+    else:
+        for k in ACTION_KEYS:
+            item[k] = int(row[k])
+        for k in MASK_KEYS:
+            v = row[k]
+            item[k] = v.to(torch.bool).cpu() if torch.is_tensor(v) else bool(v)
+    return item
+
+
+class RingBuffer:
+    """Thread-safe fixed-capacity FIFO buffer with uniform random sampling."""
+
+    def __init__(self, capacity: int):
+        self.capacity = int(capacity)
+        self._buf: deque[dict[str, Any]] = deque(maxlen=self.capacity)
+        self._lock = threading.Lock()
+        self.total_added = 0
+
+    def extend(self, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        with self._lock:
+            self._buf.extend(items)
+            self.total_added += len(items)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._buf)
+
+    def sample(self, k: int, rng: random.Random) -> list[dict[str, Any]]:
+        with self._lock:
+            n = len(self._buf)
+            if n == 0:
+                return []
+            if n >= k:
+                return rng.sample(self._buf, k)
+            return [self._buf[rng.randrange(n)] for _ in range(k)]
+
+
+def _masked_kl(
+    t_logits: torch.Tensor,
+    s_logits: torch.Tensor,
+    mask: torch.Tensor,
+    active: torch.Tensor | None = None,
+    temp: float = 1.0,
+) -> torch.Tensor:
+    """Per-sample masked KL(p_teacher || p_student) * temp^2, shape `[B]`."""
+    t32 = (t_logits.float() / temp).masked_fill(~mask, -1e9)
+    s32 = (s_logits.float() / temp).masked_fill(~mask, -1e9)
+    t_logp = F.log_softmax(t32, dim=-1)
+    s_logp = F.log_softmax(s32, dim=-1)
+    t_prob = t_logp.exp().masked_fill(~mask, 0.0)
+    kl = (t_prob * (t_logp - s_logp)).masked_fill(~mask, 0.0).sum(dim=-1) * (temp * temp)
+    if active is not None:
+        kl = kl * active.to(kl.dtype)
+    return kl
+
+
+def _collate_economy(rows: list[dict[str, Any]], device: str) -> dict[str, torch.Tensor]:
+    obs = [row_observation(r) for r in rows]
+    cat, cont, valid = pack_observations(obs)
+    n = cat.shape[1] // 5
+    tensors: dict[str, torch.Tensor] = {
+        "cat_ids": cat.to(device=device, dtype=torch.long, non_blocking=True),
+        "cont_feats": cont.to(device=device, non_blocking=True),
+        "valid_mask": valid.to(device=device, non_blocking=True),
+    }
+    for k in MASK_KEYS:
+        if k in ("src_mask", "tgt_mask"):
+            val = torch.stack([pad_pointer_mask(r[k], n) for r in rows])
+        elif k in ("type_mask", "band_mask", "opt_mask"):
+            val = torch.stack([r[k] for r in rows])
+        else:
+            val = torch.tensor([bool(r[k]) for r in rows], dtype=torch.bool)
+        tensors[k] = val.to(device=device, non_blocking=True)
+    for k in ACTION_KEYS:
+        tensors[k] = torch.tensor([int(r[k]) for r in rows], dtype=torch.long, device=device)
+    return tensors
+
+
+def _forward_economy_logits(model, tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Compute masked-ready logits for all economy sub-heads plus value_logits and aux."""
+    h = model.encode_tokens(tensors["cat_ids"], tensors["cont_feats"], tensors["valid_mask"])
+    val_logits = model.predict_value_logits()
+    aux_raw = model.predict_aux(h[:, VALUE_CLS_IDX])
+    B, N = h.shape[:2]
+    ar = torch.arange(B, device=h.device)
+    g_pol = h[:, POLICY_CLS_IDX]
+    a_type = tensors["a_type"]
+    a_src = tensors["a_src"]
+    a_tgt = tensors["a_tgt"]
+
+    type_logits = model.type_head(g_pol)
+    ctx1 = model.src_ctx_proj(torch.cat([g_pol, model.type_emb(a_type)], dim=-1))
+    src_keys = model.src_key_proj(h)
+    src_logits = torch.einsum("bd,bnd->bn", ctx1, src_keys) * model._scale
+    band_logits = model.band_head(ctx1)
+
+    safe_src = a_src.clamp(min=0, max=N - 1)
+    src_h = h[ar, safe_src]
+    ctx2 = model.tgt_ctx_proj(torch.cat([ctx1, src_h], dim=-1))
+    tgt_keys = model.tgt_key_proj(h)
+    tgt_logits = torch.einsum("bd,bnd->bn", ctx2, tgt_keys) * model._scale
+
+    safe_tgt = a_tgt.clamp(min=0, max=N - 1)
+    tgt_h = h[ar, safe_tgt]
+    ctx3 = model.opt_ctx_proj(torch.cat([ctx2, tgt_h], dim=-1))
+    is_equip = (a_type == TYPE_EQUIP).unsqueeze(-1)
+    opt_logits = torch.where(is_equip, model.replace_head(ctx3), model.dir_head(ctx3))
+
+    return {
+        "type_logits": type_logits,
+        "src_logits": src_logits,
+        "band_logits": band_logits,
+        "tgt_logits": tgt_logits,
+        "opt_logits": opt_logits,
+        "val_logits": val_logits,
+        "aux_raw": aux_raw,
+    }
+
+
+def _forward_layout_logits(
+    model,
+    cat: torch.Tensor,
+    cont: torch.Tensor,
+    valid: torch.Tensor,
+    records: list[dict[str, Any]],
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]], torch.Tensor, torch.Tensor]:
+    """Compute per-step `[B, 145]` layout logits + masks + active flags, plus value_logits and aux."""
+    h = model.encode_tokens(cat, cont, valid)
+    val_logits = model.predict_value_logits()
+    aux_raw = model.predict_aux(h[:, VALUE_CLS_IDX])
+    steps_out: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    with _fp32_layout_ctx(h):
+        h32 = h.float()
+        keys, hidden = model._layout_context(h32)
+        device = h.device
+        b = len(records)
+        stage_idx, is_boss = model._layout_stage_boss(cat, cont)
+        tile_occ = torch.zeros((b, 36, model.layout_width), dtype=keys.dtype, device=device)
+        lengths = [len(r["choices"]) for r in records]
+        ar = torch.arange(b, device=device)
+        for step in range(max(lengths, default=0)):
+            active = torch.tensor([step < n for n in lengths], dtype=torch.bool, device=device)
+            fields = {
+                k: torch.tensor(
+                    [int(r[k][step]) if step < lengths[i] else (STASH if k == "choices" else 0) for i, r in enumerate(records)],
+                    dtype=torch.long,
+                    device=device,
+                )
+                for k in ("source", "entity", "kind", "choices")
+            }
+            mask = torch.zeros((b, 145), dtype=torch.bool, device=device)
+            mask[:, STASH] = True
+            for i, r in enumerate(records):
+                if step < lengths[i]:
+                    mask[i] = r["masks"][step].to(device=device, non_blocking=True)
+            unit = model.layout_unit(
+                h32[ar, fields["source"]] + model.entity_emb(fields["entity"]) + model.layout_kind(fields["kind"])
+            )
+            r_idx = model.entity_range_idx[fields["entity"]]
+            geom_step = model.range_geom_table[stage_idx, is_boss, r_idx]
+            logits = model._layout_step_logits(torch.tanh(unit + hidden), keys, tile_occ, geom_step)
+            steps_out.append((logits, mask, active))
+            hidden, tile_occ = model._layout_step_update(
+                unit, fields["choices"], active, keys, hidden, tile_occ, geom_step, r_idx
+            )
+    return steps_out, val_logits, aux_raw
+
+
+def compute_distill_loss(
+    student,
+    teachers: list[Any],
+    ingame_rows: list[dict[str, Any]],
+    draft_rows: list[dict[str, Any]],
+    *,
+    device: str,
+    bf16: bool,
+    cfg: dict[str, Any],
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute exact Soft-KL distillation loss across economy, layout, draft, value, and aux."""
+    kl_temp = float(cfg.get("kl_temperature", 1.0))
+    draft_w = float(cfg.get("draft_loss_weight", 1.0))
+    layout_w = float(cfg.get("layout_loss_weight", 1.0))
+    val_w = float(cfg.get("value_loss_weight", 0.5))
+    aux_w = float(cfg.get("aux_loss_weight", 0.25))
+    draft_ce_mix = float(cfg.get("draft_ce_mix", 0.1))
+
+    total_loss = torch.zeros((), device=device, dtype=torch.float32)
+    metrics: dict[str, float] = {}
+
+    # 1. In-game economy rows (grouped by teacher_id for frozen teacher forward)
+    econ_rows = [r for r in ingame_rows if r["kind"] == "economy"]
+    if econ_rows:
+        econ_kl_sum = torch.zeros((), device=device, dtype=torch.float32)
+        val_kl_sum = torch.zeros((), device=device, dtype=torch.float32)
+        aux_mse_sum = torch.zeros((), device=device, dtype=torch.float32)
+        n_econ = len(econ_rows)
+        for tid in range(len(teachers)):
+            sub = [r for r in econ_rows if r["teacher_id"] == tid]
+            if not sub:
+                continue
+            tensors = _collate_economy(sub, device)
+            with torch.inference_mode(), amp_autocast(device, bf16):
+                t_out = _forward_economy_logits(teachers[tid], tensors)
+            with amp_autocast(device, bf16):
+                s_out = _forward_economy_logits(student, tensors)
+            kl_sample = (
+                _masked_kl(t_out["type_logits"], s_out["type_logits"], tensors["type_mask"], temp=kl_temp)
+                + _masked_kl(t_out["src_logits"], s_out["src_logits"], tensors["src_mask"], tensors["has_src"], temp=kl_temp)
+                + _masked_kl(t_out["band_logits"], s_out["band_logits"], tensors["band_mask"], tensors["has_band"], temp=kl_temp)
+                + _masked_kl(t_out["tgt_logits"], s_out["tgt_logits"], tensors["tgt_mask"], tensors["has_tgt"], temp=kl_temp)
+                + _masked_kl(t_out["opt_logits"], s_out["opt_logits"], tensors["opt_mask"], tensors["has_opt"], temp=kl_temp)
+            )
+            econ_kl_sum = econ_kl_sum + kl_sample.sum()
+            t_v = F.log_softmax(t_out["val_logits"].float(), dim=-1)
+            s_v = F.log_softmax(s_out["val_logits"].float(), dim=-1)
+            val_kl_sum = val_kl_sum + (t_v.exp() * (t_v - s_v)).sum(dim=-1).sum()
+            aux_mse_sum = aux_mse_sum + F.mse_loss(s_out["aux_raw"].float(), t_out["aux_raw"].float(), reduction="sum") / 4.0
+        econ_kl = econ_kl_sum / n_econ
+        val_kl = val_kl_sum / n_econ
+        aux_mse = aux_mse_sum / n_econ
+        total_loss = total_loss + econ_kl + val_w * val_kl + aux_w * aux_mse
+        metrics["econ_kl"] = float(econ_kl.detach())
+        metrics["val_kl"] = float(val_kl.detach())
+        metrics["aux_mse"] = float(aux_mse.detach())
+
+    # 2. In-game layout rows
+    lay_rows = [r for r in ingame_rows if r["kind"] == "layout" and len(r["layout"]["choices"]) > 0]
+    if lay_rows:
+        lay_kl_sum = torch.zeros((), device=device, dtype=torch.float32)
+        lay_val_sum = torch.zeros((), device=device, dtype=torch.float32)
+        n_lay = len(lay_rows)
+        for tid in range(len(teachers)):
+            sub = [r for r in lay_rows if r["teacher_id"] == tid]
+            if not sub:
+                continue
+            obs = [row_observation(r) for r in sub]
+            cat, cont, valid = pack_observations(obs)
+            cat = cat.to(device=device, dtype=torch.long, non_blocking=True)
+            cont = cont.to(device=device, non_blocking=True)
+            valid = valid.to(device=device, non_blocking=True)
+            recs = [r["layout"] for r in sub]
+            lengths = torch.tensor([len(r["choices"]) for r in recs], dtype=torch.float32, device=device).clamp_min(1.0)
+            with torch.inference_mode(), amp_autocast(device, bf16):
+                t_steps, t_val_logits, _ = _forward_layout_logits(teachers[tid], cat, cont, valid, recs)
+            with amp_autocast(device, bf16):
+                s_steps, s_val_logits, _ = _forward_layout_logits(student, cat, cont, valid, recs)
+            per_ep_kl = torch.zeros(len(sub), device=device, dtype=torch.float32)
+            for (t_log, mask, active), (s_log, _, _) in zip(t_steps, s_steps):
+                per_ep_kl = per_ep_kl + _masked_kl(t_log, s_log, mask, active, temp=kl_temp)
+            lay_kl_sum = lay_kl_sum + (per_ep_kl / lengths).sum()
+            t_v = F.log_softmax(t_val_logits.float(), dim=-1)
+            s_v = F.log_softmax(s_val_logits.float(), dim=-1)
+            lay_val_sum = lay_val_sum + (t_v.exp() * (t_v - s_v)).sum(dim=-1).sum()
+        lay_kl = lay_kl_sum / n_lay
+        lay_val_kl = lay_val_sum / n_lay
+        total_loss = total_loss + layout_w * lay_kl + 0.5 * val_w * lay_val_kl
+        metrics["lay_kl"] = float(lay_kl.detach())
+
+    # 3. BAND_DRAFT rows (highest-PPO-score winning teacher per seed)
+    if draft_rows:
+        draft_kl_sum = torch.zeros((), device=device, dtype=torch.float32)
+        draft_ce_sum = torch.zeros((), device=device, dtype=torch.float32)
+        n_draft = len(draft_rows)
+        for tid in range(len(teachers)):
+            sub = [r for r in draft_rows if r["teacher_id"] == tid]
+            if not sub:
+                continue
+            tensors = _collate_economy(sub, device)
+            with torch.inference_mode(), amp_autocast(device, bf16):
+                t_out = _forward_economy_logits(teachers[tid], tensors)
+            with amp_autocast(device, bf16):
+                s_out = _forward_economy_logits(student, tensors)
+            draft_kl_sum = draft_kl_sum + _masked_kl(
+                t_out["band_logits"], s_out["band_logits"], tensors["band_mask"], tensors["has_band"], temp=kl_temp
+            ).sum()
+            if draft_ce_mix > 0.0:
+                s_logp = F.log_softmax(s_out["band_logits"].float().masked_fill(~tensors["band_mask"], -1e9), dim=-1)
+                ar = torch.arange(len(sub), device=device)
+                safe_band = tensors["a_src"].clamp(min=0, max=s_logp.shape[1] - 1)
+                draft_ce_sum = draft_ce_sum + (-s_logp[ar, safe_band] * tensors["has_band"].float()).sum()
+        draft_kl = draft_kl_sum / n_draft
+        draft_ce = draft_ce_sum / n_draft
+        total_loss = total_loss + draft_w * ((1.0 - draft_ce_mix) * draft_kl + draft_ce_mix * draft_ce)
+        metrics["draft_kl"] = float(draft_kl.detach())
+        if draft_ce_mix > 0.0:
+            metrics["draft_ce"] = float(draft_ce.detach())
+
+    metrics["loss"] = float(total_loss.detach())
+    return total_loss, metrics
+
+
+def run_validation(
+    pool: AsyncGPUPool,
+    student_eval,
+    student_state: dict[str, torch.Tensor],
+    cfg: dict[str, Any],
+    device: str,
+    band_names: dict[str, str],
+) -> dict[str, Any]:
+    """Run unbanned solo validation on GPU 0 using the latest student weights."""
+    student_eval.load_state_dict({k: v.to(device) for k, v in student_state.items()}, strict=True)
+    student_eval.eval()
+    eval_modes = cfg["eval_modes"]
+    ep_per_mode = int(cfg["eval_episodes_per_mode"])
+    eval_seed = int(cfg["eval_seed"])
+    cases = [{"mode": m, "seed": eval_seed + i, "split": "validation"} for i in range(ep_per_mode) for m in eval_modes]
+    _, results, stats = pool.collect(
+        student_eval,
+        cases,
+        version=0,
+        temperature=0.0,
+        cap=int(cfg.get("prep_cap", 80)),
+        training=False,
+        bf16=True,
+        device=device,
+        skip_failed_rooms=True,
+    )
+    wins = sum(int(bool(r["victory"])) for r in results)
+    n = max(1, len(results))
+    wr = wins / n
+    rnd = float(np.mean([r["rounds_passed"] for r in results])) if results else 0.0
+    by_mode = {}
+    for m in eval_modes:
+        sub = [r for r in results if r["mode"] == m]
+        by_mode[m] = f"{sum(int(bool(r['victory'])) for r in sub)}/{len(sub)}"
+    bands = Counter((r.get("bands_by_seat") or [None])[0] for r in results)
+    top_bands = [(b, band_names.get(b, b), c) for b, c in bands.most_common(5)]
+    return {
+        "wr": wr,
+        "wins": wins,
+        "episodes": len(results),
+        "rnd": rnd,
+        "by_mode": by_mode,
+        "top_bands": top_bands,
+        "lay_blk": stats["layout"]["blocked"],
+        "err": stats["sim_errors"],
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Dual-GPU streaming multi-teacher distillation (A/B/C/D -> M0)")
+    parser.add_argument("--config", required=True, help="Path to distillation JSON config")
+    parser.add_argument("--output", required=True, help="Output directory for logs and checkpoints")
+    parser.add_argument("--resume", action="store_true", help="Resume student from output/last.pt")
+    args = parser.parse_args()
+
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    out_dir = Path(args.output).resolve()
+    if not args.resume:
+        out_dir.mkdir(parents=True, exist_ok=False)
+    else:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    os.environ["ARK_ENGINE_PEGASUS_FIX"] = "1"
+    os.environ.pop("ARK_BAN_BANDS", None)
+    os.environ.pop("ARK_BAN_BONDS", None)
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.mha.set_fastpath_enabled(False)
+
+    teacher_dev = cfg.get("teacher_device", "cuda:0")
+    student_dev = cfg.get("student_device", "cuda:1")
+    bf16 = bool(cfg.get("bf16", True))
+    catalog = get_catalog(DATA)
+    band_names = {
+        bid: rec.get("name", bid)
+        for bid, rec in json.loads((DATA / "bands.json").read_text(encoding="utf-8")).items()
+        if isinstance(rec, dict)
+    }
+
+    teacher_specs = cfg["teachers"]  # list of {"name": "A", "checkpoint": "..."}
+    n_teachers = len(teacher_specs)
+    teachers_gpu0 = []
+    teachers_gpu1 = []
+    for spec in teacher_specs:
+        m0, _, _, pay0 = load(spec["checkpoint"], catalog, teacher_dev, restore_rng=False, load_optimizer=False, variant="solo")
+        m0.eval()
+        for p in m0.parameters():
+            p.requires_grad_(False)
+        teachers_gpu0.append(m0)
+
+        m1, _, _, _ = load(spec["checkpoint"], catalog, student_dev, restore_rng=False, load_optimizer=False, variant="solo")
+        m1.eval()
+        for p in m1.parameters():
+            p.requires_grad_(False)
+        teachers_gpu1.append(m1)
+        print(f"Loaded teacher {spec['name']} (u{pay0['extra']['update']}) on {teacher_dev} & {student_dev}", flush=True)
+
+    # Student model on GPU 1 + shadow eval model on GPU 0
+    ckpt_init = out_dir / "last.pt" if args.resume else Path(cfg["init_checkpoint"])
+    student, optimizer, groups, pay_s = load(
+        ckpt_init,
+        catalog,
+        student_dev,
+        restore_rng=args.resume,
+        load_optimizer=args.resume,
+        optimizer_cfg=cfg,
+        variant="solo",
+    )
+    student.configure_trainable("full")
+    student.train()
+    student_eval, _, _, _ = load(
+        ckpt_init, catalog, teacher_dev, restore_rng=False, load_optimizer=False, variant="solo"
+    )
+    student_eval.eval()
+
+    start_step = int(pay_s["extra"].get("update", 0)) if args.resume else 0
+    best_wr = float(pay_s["extra"].get("best_score", -1.0) or -1.0) if args.resume else -1.0
+    total_steps = int(cfg["total_steps"])
+
+    buf_cap = int(cfg.get("buffer_capacity_per_teacher", 100000))
+    draft_cap = int(cfg.get("draft_buffer_capacity", 20000))
+    ingame_bufs = [RingBuffer(buf_cap) for _ in range(n_teachers)]
+    draft_buf = RingBuffer(draft_cap)
+
+    stop_event = threading.Event()
+    val_req_event = threading.Event()
+    val_done_event = threading.Event()
+    val_box: dict[str, Any] = {}
+    producer_stats = {"waves": 0, "seeds": 0, "draft_winners": Counter(), "wins_by_teacher": Counter(), "error": None}
+    summary_path = out_dir / "summary.log"
+
+    def log_line(msg: str) -> None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] {msg}"
+        print(line, flush=True)
+        with summary_path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def producer_loop() -> None:
+        try:
+            rng_p = random.Random(int(cfg.get("seed", 20261212)))
+            modes = cfg["train_modes"]
+            probs = cfg["train_probabilities"]
+            seeds_per_wave = int(cfg.get("seeds_per_wave", 24))
+            seed_cursor = int(cfg.get("train_seed_base", 880000000))
+            rw = cfg["reward"]
+            workers = int(cfg.get("workers", 64))
+            min_batch = int(cfg.get("min_batch", 48))
+            batch_ms = int(cfg.get("batch_ms", 12))
+            prep_cap = int(cfg.get("prep_cap", 80))
+
+            with AsyncGPUPool(workers, team=True, min_batch=min_batch, batch_ms=batch_ms) as pool:
+                while not stop_event.is_set():
+                    if val_req_event.is_set():
+                        val_box["result"] = run_validation(
+                            pool, student_eval, val_box["state"], cfg, teacher_dev, band_names
+                        )
+                        val_req_event.clear()
+                        val_done_event.set()
+                        continue
+
+                    chosen_modes = rng_p.choices(modes, weights=probs, k=seeds_per_wave)
+                    cases = [
+                        {"mode": m, "seed": seed_cursor + i, "split": "distill"}
+                        for i, m in enumerate(chosen_modes)
+                    ]
+                    seed_cursor += seeds_per_wave
+
+                    t0 = time.perf_counter()
+                    by_teacher: list[dict[tuple[str, int], tuple[list[dict[str, Any]], dict[str, Any]]]] = []
+                    for tid in range(n_teachers):
+                        if stop_event.is_set():
+                            return
+                        eps, ress, _ = pool.collect(
+                            teachers_gpu0[tid],
+                            cases,
+                            version=0,
+                            temperature=1.0,
+                            cap=prep_cap,
+                            training=True,
+                            bf16=bf16,
+                            device=teacher_dev,
+                            skip_failed_rooms=True,
+                        )
+                        by_teacher.append({(r["mode"], r["seed"]): (ep, r) for ep, r in zip(eps, ress)})
+
+                    draft_added: list[dict[str, Any]] = []
+                    ingame_added: list[list[dict[str, Any]]] = [[] for _ in range(n_teachers)]
+                    for c in cases:
+                        key = (c["mode"], c["seed"])
+                        best_tid = None
+                        best_score = -1e9
+                        for tid in range(n_teachers):
+                            pair = by_teacher[tid].get(key)
+                            if pair is None:
+                                continue
+                            ep, res = pair
+                            if not res.get("victory"):
+                                continue
+                            producer_stats["wins_by_teacher"][tid] += 1
+                            sc = ppo_episode_score(res, rw)
+                            if sc > best_score:
+                                best_score = sc
+                                best_tid = tid
+                            for r in ep:
+                                if r.get("phase") != "BAND_DRAFT":
+                                    ingame_added[tid].append(compact_distill_row(r, tid))
+                        if best_tid is not None:
+                            ep_best, _ = by_teacher[best_tid][key]
+                            for r in ep_best:
+                                if r.get("phase") == "BAND_DRAFT":
+                                    draft_added.append(compact_distill_row(r, best_tid))
+                                    producer_stats["draft_winners"][best_tid] += 1
+                                    break
+
+                    for tid in range(n_teachers):
+                        ingame_bufs[tid].extend(ingame_added[tid])
+                    draft_buf.extend(draft_added)
+                    producer_stats["waves"] += 1
+                    producer_stats["seeds"] += seeds_per_wave
+                    dt = time.perf_counter() - t0
+                    buf_lens = "/".join(str(len(b)) for b in ingame_bufs)
+                    win_str = "/".join(
+                        f"{teacher_specs[i]['name']}:{len(ingame_added[i])}" for i in range(n_teachers)
+                    )
+                    log_line(
+                        f"WAVE {producer_stats['waves']:04d} ({seeds_per_wave} seeds, {dt:.1f}s) | "
+                        f"added_steps=[{win_str}] draft=+{len(draft_added)} | bufs=[{buf_lens}] draft_buf={len(draft_buf)}"
+                    )
+        except Exception as exc:
+            producer_stats["error"] = repr(exc)
+            log_line(f"PRODUCER ERROR: {exc!r}")
+            stop_event.set()
+
+    prod_thread = threading.Thread(target=producer_loop, name="gpu0-teachers", daemon=True)
+    prod_thread.start()
+
+    min_buf = int(cfg.get("min_buffer_per_teacher", 2048))
+    min_draft = int(cfg.get("min_draft_buffer", 16))
+    log_line(f"Waiting for balanced buffers (min_per_teacher={min_buf}, min_draft={min_draft})...")
+    while not stop_event.is_set():
+        if all(len(b) >= min_buf for b in ingame_bufs) and len(draft_buf) >= min_draft:
+            break
+        time.sleep(2.0)
+
+    if stop_event.is_set():
+        raise RuntimeError(f"Producer stopped before training started: {producer_stats['error']}")
+
+    rng_s = random.Random(int(cfg.get("seed", 20261212)) + 1009)
+    batch_per_teacher = int(cfg.get("batch_per_teacher", 128))
+    draft_batch_size = int(cfg.get("draft_batch_size", 64))
+    log_every = int(cfg.get("log_every_steps", 50))
+    val_every = int(cfg.get("val_every_steps", 250))
+    save_every = int(cfg.get("save_every_steps", 250))
+    lr_end_scale = float(cfg.get("lr_end_scale", 0.1))
+    base_lrs = {g["name"]: float(g["lr"]) for g in optimizer.param_groups}
+
+    def run_val_now(step: int) -> None:
+        nonlocal best_wr
+        val_done_event.clear()
+        val_box["state"] = {k: v.detach().cpu() for k, v in student.state_dict().items()}
+        val_req_event.set()
+        while not val_done_event.wait(timeout=1.0):
+            if stop_event.is_set():
+                return
+        res = val_box.pop("result")
+        modes_str = " ".join(f"{m.replace('mode_single_', 'S')}:{v}" for m, v in res["by_mode"].items())
+        log_line(
+            f"VAL step={step:05d} | wr={res['wr']:.4f} ({res['wins']}/{res['episodes']}) rnd={res['rnd']:.2f} | "
+            f"{modes_str} | lay_blk={res['lay_blk']} err={res['err']} | bands={res['top_bands']}"
+        )
+        if res["wr"] > best_wr:
+            best_wr = res["wr"]
+            save(out_dir / "best.pt", student, optimizer, cfg, step, best_wr)
+            log_line(f"NEW BEST best.pt at step={step} (wr={best_wr:.4f})")
+
+    # Initial baseline VAL
+    if start_step == 0 and bool(cfg.get("eval_initial", True)):
+        run_val_now(0)
+
+    accum: dict[str, list[float]] = {}
+    t_log = time.perf_counter()
+    for step in range(start_step + 1, total_steps + 1):
+        if stop_event.is_set():
+            raise RuntimeError(f"Producer failed during training: {producer_stats['error']}")
+
+        # Cosine LR decay
+        prog = min(1.0, (step - 1) / max(1, total_steps - 1))
+        mult = lr_end_scale + 0.5 * (1.0 - lr_end_scale) * (1.0 + math.cos(math.pi * prog))
+        for g in optimizer.param_groups:
+            g["lr"] = base_lrs[g["name"]] * mult
+
+        # Strictly balanced 25% x 4 in-game batch + draft batch
+        ingame_rows: list[dict[str, Any]] = []
+        for tid in range(n_teachers):
+            ingame_rows.extend(ingame_bufs[tid].sample(batch_per_teacher, rng_s))
+        draft_rows = draft_buf.sample(draft_batch_size, rng_s)
+
+        optimizer.zero_grad(set_to_none=True)
+        loss, m = compute_distill_loss(
+            student, teachers_gpu1, ingame_rows, draft_rows, device=student_dev, bf16=bf16, cfg=cfg
+        )
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(
+            [p for p in student.parameters() if p.requires_grad], float(cfg.get("max_grad_norm", 0.5))
+        )
+        optimizer.step()
+
+        for k, v in m.items():
+            accum.setdefault(k, []).append(v)
+
+        if step % log_every == 0 or step == total_steps:
+            dt = time.perf_counter() - t_log
+            t_log = time.perf_counter()
+            mean_str = " ".join(f"{k}={np.mean(vs):.4f}" for k, vs in sorted(accum.items()))
+            lr_actor = next(g["lr"] for g in optimizer.param_groups if g["name"] == "actor")
+            log_line(
+                f"STEP {step:05d}/{total_steps} ({dt:.1f}s) | {mean_str} | lr={lr_actor:.2e} | waves={producer_stats['waves']}"
+            )
+            accum.clear()
+
+        if step % save_every == 0 or step == total_steps:
+            save(out_dir / "last.pt", student, optimizer, cfg, step, best_wr)
+
+        if step % val_every == 0 or step == total_steps:
+            run_val_now(step)
+
+    stop_event.set()
+    prod_thread.join(timeout=30.0)
+    log_line(f"Distillation completed at step={total_steps}, best_wr={best_wr:.4f}")
+
+
+if __name__ == "__main__":
+    main()
