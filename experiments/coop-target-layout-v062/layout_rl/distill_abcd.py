@@ -282,7 +282,7 @@ def compute_distill_loss(
             if not sub:
                 continue
             tensors = _collate_economy(sub, device)
-            with torch.inference_mode(), amp_autocast(device, bf16):
+            with torch.no_grad(), amp_autocast(device, bf16):
                 t_out = _forward_economy_logits(teachers[tid], tensors)
             with amp_autocast(device, bf16):
                 s_out = _forward_economy_logits(student, tensors)
@@ -323,7 +323,7 @@ def compute_distill_loss(
             valid = valid.to(device=device, non_blocking=True)
             recs = [r["layout"] for r in sub]
             lengths = torch.tensor([len(r["choices"]) for r in recs], dtype=torch.float32, device=device).clamp_min(1.0)
-            with torch.inference_mode(), amp_autocast(device, bf16):
+            with torch.no_grad(), amp_autocast(device, bf16):
                 t_steps, t_val_logits, _ = _forward_layout_logits(teachers[tid], cat, cont, valid, recs)
             with amp_autocast(device, bf16):
                 s_steps, s_val_logits, _ = _forward_layout_logits(student, cat, cont, valid, recs)
@@ -349,7 +349,7 @@ def compute_distill_loss(
             if not sub:
                 continue
             tensors = _collate_economy(sub, device)
-            with torch.inference_mode(), amp_autocast(device, bf16):
+            with torch.no_grad(), amp_autocast(device, bf16):
                 t_out = _forward_economy_logits(teachers[tid], tensors)
             with amp_autocast(device, bf16):
                 s_out = _forward_economy_logits(student, tensors)
