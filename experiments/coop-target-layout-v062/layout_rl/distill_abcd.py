@@ -25,6 +25,9 @@ import math
 import os
 from pathlib import Path
 import queue
+import shutil
+import subprocess
+import sys
 import random
 import threading
 import time
@@ -350,9 +353,9 @@ def compute_distill_loss_prepared(
         val_kl = val_kl_sum / n_econ
         aux_mse = aux_mse_sum / n_econ
         total_loss = total_loss + econ_kl + val_w * val_kl + aux_w * aux_mse
-        metrics["econ_kl"] = float(econ_kl.detach())
-        metrics["val_kl"] = float(val_kl.detach())
-        metrics["aux_mse"] = float(aux_mse.detach())
+        metrics["econ_kl"] = econ_kl.detach()
+        metrics["val_kl"] = val_kl.detach()
+        metrics["aux_mse"] = aux_mse.detach()
 
     # 2. In-game layout rows (1 batched student forward + per-teacher frozen forwards on slices)
     if "lay" in prepared:
@@ -378,7 +381,7 @@ def compute_distill_loss_prepared(
         lay_kl = lay_kl_sum / n_lay
         lay_val_kl = lay_val_sum / n_lay
         total_loss = total_loss + layout_w * lay_kl + 0.5 * val_w * lay_val_kl
-        metrics["lay_kl"] = float(lay_kl.detach())
+        metrics["lay_kl"] = lay_kl.detach()
 
     # 3. BAND_DRAFT rows (1 batched student forward + per-teacher frozen forwards on slices)
     if "draft" in prepared:
@@ -403,11 +406,11 @@ def compute_distill_loss_prepared(
         draft_kl = draft_kl_sum / n_draft
         draft_ce = draft_ce_sum / n_draft
         total_loss = total_loss + draft_w * ((1.0 - draft_ce_mix) * draft_kl + draft_ce_mix * draft_ce)
-        metrics["draft_kl"] = float(draft_kl.detach())
+        metrics["draft_kl"] = draft_kl.detach()
         if draft_ce_mix > 0.0:
-            metrics["draft_ce"] = float(draft_ce.detach())
+            metrics["draft_ce"] = draft_ce.detach()
 
-    metrics["loss"] = float(total_loss.detach())
+    metrics["loss"] = total_loss.detach()
     return total_loss, metrics
 
 def run_validation(
@@ -458,15 +461,175 @@ def run_validation(
     }
 
 
+
+def _atomic_torch_save(obj: Any, path: Path) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def _atomic_json_save(obj: Any, path: Path) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _run_producer_process(cfg: dict[str, Any], out_dir: Path, shm_dir: Path, start_step: int, resumed: bool) -> None:
+    """Dedicated GPU 0 OS process: runs 4-teacher paired rollouts and writes waves to /dev/shm."""
+    os.environ["ARK_ENGINE_PEGASUS_FIX"] = "1"
+    os.environ.pop("ARK_BAN_BANDS", None)
+    os.environ.pop("ARK_BAN_BONDS", None)
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.mha.set_fastpath_enabled(False)
+
+    teacher_dev = cfg.get("teacher_device", "cuda:0")
+    bf16 = bool(cfg.get("bf16", True))
+    catalog = get_catalog(DATA)
+    band_names = {
+        bid: rec.get("name", bid)
+        for bid, rec in json.loads((DATA / "bands.json").read_text(encoding="utf-8")).items()
+        if isinstance(rec, dict)
+    }
+
+    teacher_specs = cfg["teachers"]
+    n_teachers = len(teacher_specs)
+    teachers_gpu0 = []
+    for spec in teacher_specs:
+        m0, _, _, pay0 = load(spec["checkpoint"], catalog, teacher_dev, restore_rng=False, load_optimizer=False, variant="solo")
+        m0.eval()
+        for p in m0.parameters():
+            p.requires_grad_(False)
+        teachers_gpu0.append(m0)
+        print(f"[producer] Loaded teacher {spec['name']} (u{pay0['extra']['update']}) on {teacher_dev}", flush=True)
+
+    ckpt_init = out_dir / "last.pt" if resumed and (out_dir / "last.pt").exists() else Path(cfg["init_checkpoint"])
+    student_eval, _, _, _ = load(ckpt_init, catalog, teacher_dev, restore_rng=False, load_optimizer=False, variant="solo")
+    student_eval.eval()
+
+    stop_file = shm_dir / "STOP"
+    val_req_file = shm_dir / "val_req.pt"
+    val_res_file = shm_dir / "val_res.json"
+    summary_path = out_dir / "summary.log"
+
+    def log_line(msg: str) -> None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] {msg}"
+        print(line, flush=True)
+        with summary_path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    rng_p = random.Random(int(cfg.get("seed", 20261212)) + (start_step if resumed else 0))
+    modes = cfg["train_modes"]
+    probs = cfg["train_probabilities"]
+    seeds_per_wave = int(cfg.get("seeds_per_wave", 24))
+    seed_cursor = int(cfg.get("train_seed_base", 880000000)) + (start_step * 10 if resumed else 0)
+    rw = cfg["reward"]
+    workers = int(cfg.get("workers", 64))
+    min_batch = int(cfg.get("min_batch", 48))
+    batch_ms = int(cfg.get("batch_ms", 12))
+    prep_cap = int(cfg.get("prep_cap", 80))
+    wave_idx = 0
+
+    with AsyncGPUPool(workers, team=True, min_batch=min_batch, batch_ms=batch_ms) as pool:
+        while not stop_file.exists():
+            if val_req_file.exists():
+                req = torch.load(val_req_file, map_location="cpu", weights_only=False)
+                res = run_validation(pool, student_eval, req["state"], cfg, teacher_dev, band_names)
+                _atomic_json_save(res, val_res_file)
+                try:
+                    val_req_file.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+
+            # Backpressure if learner hasn't consumed >16 queued wave files yet
+            pending_waves = list(shm_dir.glob("wave_*.pt"))
+            if len(pending_waves) >= 16:
+                time.sleep(1.0)
+                continue
+
+            chosen_modes = rng_p.choices(modes, weights=probs, k=seeds_per_wave)
+            cases = [
+                {"mode": m, "seed": seed_cursor + i, "split": "distill"}
+                for i, m in enumerate(chosen_modes)
+            ]
+            seed_cursor += seeds_per_wave
+
+            t0 = time.perf_counter()
+            by_teacher: list[dict[tuple[str, int], tuple[list[dict[str, Any]], dict[str, Any]]]] = []
+            for tid in range(n_teachers):
+                if stop_file.exists():
+                    return
+                eps, ress, _ = pool.collect(
+                    teachers_gpu0[tid],
+                    cases,
+                    version=0,
+                    temperature=1.0,
+                    cap=prep_cap,
+                    training=True,
+                    bf16=bf16,
+                    device=teacher_dev,
+                    skip_failed_rooms=True,
+                )
+                by_teacher.append({(r["mode"], r["seed"]): (ep, r) for ep, r in zip(eps, ress)})
+
+            draft_added: list[dict[str, Any]] = []
+            ingame_added: list[list[dict[str, Any]]] = [[] for _ in range(n_teachers)]
+            for c in cases:
+                key = (c["mode"], c["seed"])
+                best_tid = None
+                best_score = -1e9
+                for tid in range(n_teachers):
+                    pair = by_teacher[tid].get(key)
+                    if pair is None:
+                        continue
+                    ep, res = pair
+                    if not res.get("victory"):
+                        continue
+                    sc = ppo_episode_score(res, rw)
+                    if sc > best_score:
+                        best_score = sc
+                        best_tid = tid
+                    for r in ep:
+                        if r.get("phase") != "BAND_DRAFT":
+                            ingame_added[tid].append(compact_distill_row(r, tid))
+                if best_tid is not None:
+                    ep_best, _ = by_teacher[best_tid][key]
+                    for r in ep_best:
+                        if r.get("phase") == "BAND_DRAFT":
+                            draft_added.append(compact_distill_row(r, best_tid))
+                            break
+
+            wave_idx += 1
+            wave_path = shm_dir / f"wave_{wave_idx:06d}.pt"
+            _atomic_torch_save({"wave": wave_idx, "ingame": ingame_added, "draft": draft_added}, wave_path)
+            dt = time.perf_counter() - t0
+            win_str = "/".join(f"{teacher_specs[i]['name']}:{len(ingame_added[i])}" for i in range(n_teachers))
+            log_line(
+                f"WAVE {wave_idx:04d} ({seeds_per_wave} seeds, {dt:.1f}s) | "
+                f"added_steps=[{win_str}] draft=+{len(draft_added)}"
+            )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Dual-GPU streaming multi-teacher distillation (A/B/C/D -> M0)")
+    parser = argparse.ArgumentParser(description="Dual-GPU two-process streaming multi-teacher distillation (A/B/C/D -> M0)")
     parser.add_argument("--config", required=True, help="Path to distillation JSON config")
     parser.add_argument("--output", required=True, help="Output directory for logs and checkpoints")
     parser.add_argument("--resume", action="store_true", help="Resume student from output/last.pt")
+    parser.add_argument("--role", choices=("both", "producer"), default="both", help="Internal role selector")
+    parser.add_argument("--shm-dir", default="", help="Internal /dev/shm IPC directory")
+    parser.add_argument("--start-step", type=int, default=0, help="Internal start step for producer seed offset")
     args = parser.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     out_dir = Path(args.output).resolve()
+
+    if args.role == "producer":
+        _run_producer_process(cfg, out_dir, Path(args.shm_dir), args.start_step, args.resume)
+        return
+
     if not args.resume:
         out_dir.mkdir(parents=True, exist_ok=False)
     else:
@@ -481,35 +644,21 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.mha.set_fastpath_enabled(False)
 
-    teacher_dev = cfg.get("teacher_device", "cuda:0")
     student_dev = cfg.get("student_device", "cuda:1")
     bf16 = bool(cfg.get("bf16", True))
     catalog = get_catalog(DATA)
-    band_names = {
-        bid: rec.get("name", bid)
-        for bid, rec in json.loads((DATA / "bands.json").read_text(encoding="utf-8")).items()
-        if isinstance(rec, dict)
-    }
 
-    teacher_specs = cfg["teachers"]  # list of {"name": "A", "checkpoint": "..."}
+    teacher_specs = cfg["teachers"]
     n_teachers = len(teacher_specs)
-    teachers_gpu0 = []
     teachers_gpu1 = []
     for spec in teacher_specs:
-        m0, _, _, pay0 = load(spec["checkpoint"], catalog, teacher_dev, restore_rng=False, load_optimizer=False, variant="solo")
-        m0.eval()
-        for p in m0.parameters():
-            p.requires_grad_(False)
-        teachers_gpu0.append(m0)
-
-        m1, _, _, _ = load(spec["checkpoint"], catalog, student_dev, restore_rng=False, load_optimizer=False, variant="solo")
+        m1, _, _, pay1 = load(spec["checkpoint"], catalog, student_dev, restore_rng=False, load_optimizer=False, variant="solo")
         m1.eval()
         for p in m1.parameters():
             p.requires_grad_(False)
         teachers_gpu1.append(m1)
-        print(f"Loaded teacher {spec['name']} (u{pay0['extra']['update']}) on {teacher_dev} & {student_dev}", flush=True)
+        print(f"[learner] Loaded teacher {spec['name']} (u{pay1['extra']['update']}) on {student_dev}", flush=True)
 
-    # Student model on GPU 1 + shadow eval model on GPU 0
     ckpt_init = out_dir / "last.pt" if args.resume else Path(cfg["init_checkpoint"])
     student, optimizer, groups, pay_s = load(
         ckpt_init,
@@ -522,25 +671,38 @@ def main() -> None:
     )
     student.configure_trainable("full")
     student.train()
-    student_eval, _, _, _ = load(
-        ckpt_init, catalog, teacher_dev, restore_rng=False, load_optimizer=False, variant="solo"
-    )
-    student_eval.eval()
 
     start_step = int(pay_s["extra"].get("update", 0)) if args.resume else 0
     best_wr = float(pay_s["extra"].get("best_score", -1.0) or -1.0) if args.resume else -1.0
     total_steps = int(cfg["total_steps"])
 
+    # Create dedicated /dev/shm IPC folder for this run and spawn independent GPU 0 producer process
+    shm_dir = Path(f"/dev/shm/distill_abcd_{out_dir.name}_{os.getpid()}")
+    if shm_dir.exists():
+        shutil.rmtree(shm_dir)
+    shm_dir.mkdir(parents=True, exist_ok=True)
+    stop_file = shm_dir / "STOP"
+    val_req_file = shm_dir / "val_req.pt"
+    val_res_file = shm_dir / "val_res.json"
+
+    prod_cmd = [
+        sys.executable, "-u", "-m", "layout_rl.distill_abcd",
+        "--config", str(Path(args.config).resolve()),
+        "--output", str(out_dir),
+        "--role", "producer",
+        "--shm-dir", str(shm_dir),
+        "--start-step", str(start_step),
+    ]
+    if args.resume:
+        prod_cmd.append("--resume")
+    prod_proc = subprocess.Popen(prod_cmd)
+
     buf_cap = int(cfg.get("buffer_capacity_per_teacher", 100000))
     draft_cap = int(cfg.get("draft_buffer_capacity", 20000))
     ingame_bufs = [RingBuffer(buf_cap) for _ in range(n_teachers)]
     draft_buf = RingBuffer(draft_cap)
-
     stop_event = threading.Event()
-    val_req_event = threading.Event()
-    val_done_event = threading.Event()
-    val_box: dict[str, Any] = {}
-    producer_stats = {"waves": 0, "seeds": 0, "draft_winners": Counter(), "wins_by_teacher": Counter(), "error": None}
+    waves_loaded = {"count": 0}
     summary_path = out_dir / "summary.log"
 
     def log_line(msg: str) -> None:
@@ -550,214 +712,161 @@ def main() -> None:
         with summary_path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
 
-    def producer_loop() -> None:
-        try:
-            rng_p = random.Random(int(cfg.get("seed", 20261212)))
-            modes = cfg["train_modes"]
-            probs = cfg["train_probabilities"]
-            seeds_per_wave = int(cfg.get("seeds_per_wave", 24))
-            seed_cursor = int(cfg.get("train_seed_base", 880000000)) + (start_step * 10 if args.resume else 0)
-            rw = cfg["reward"]
-            workers = int(cfg.get("workers", 64))
-            min_batch = int(cfg.get("min_batch", 48))
-            batch_ms = int(cfg.get("batch_ms", 12))
-            prep_cap = int(cfg.get("prep_cap", 80))
+    def ingest_loop() -> None:
+        while not stop_event.is_set():
+            wave_files = sorted(shm_dir.glob("wave_*.pt"))
+            if not wave_files:
+                time.sleep(0.25)
+                continue
+            for wf in wave_files:
+                try:
+                    data = torch.load(wf, map_location="cpu", weights_only=False)
+                except Exception:
+                    continue
+                for tid in range(n_teachers):
+                    ingame_bufs[tid].extend(data["ingame"][tid])
+                draft_buf.extend(data["draft"])
+                waves_loaded["count"] = max(waves_loaded["count"], int(data["wave"]))
+                try:
+                    wf.unlink()
+                except FileNotFoundError:
+                    pass
 
-            with AsyncGPUPool(workers, team=True, min_batch=min_batch, batch_ms=batch_ms) as pool:
+    ingest_thread = threading.Thread(target=ingest_loop, name="shm-ingest", daemon=True)
+    ingest_thread.start()
+
+    try:
+        min_buf = int(cfg.get("min_buffer_per_teacher", 2048))
+        min_draft = int(cfg.get("min_draft_buffer", 16))
+        log_line(
+            f"[two-proc] Learner PID={os.getpid()} Producer PID={prod_proc.pid} | "
+            f"Waiting for balanced buffers (min_per_teacher={min_buf}, min_draft={min_draft})..."
+        )
+        while not stop_event.is_set():
+            if prod_proc.poll() is not None:
+                raise RuntimeError(f"Producer process exited early with code {prod_proc.returncode}")
+            if all(len(b) >= min_buf for b in ingame_bufs) and len(draft_buf) >= min_draft:
+                break
+            time.sleep(1.0)
+
+        rng_s = random.Random(int(cfg.get("seed", 20261212)) + 1009 + start_step)
+        batch_per_teacher = int(cfg.get("batch_per_teacher", 128))
+        draft_batch_size = int(cfg.get("draft_batch_size", 64))
+        log_every = int(cfg.get("log_every_steps", 100))
+        val_every = int(cfg.get("val_every_steps", 500))
+        save_every = int(cfg.get("save_every_steps", 500))
+        lr_end_scale = float(cfg.get("lr_end_scale", 0.1))
+        cfg_lrs = cfg.get("learning_rates", {})
+        base_lrs = {g["name"]: float(cfg_lrs.get(g["name"], g["lr"])) for g in optimizer.param_groups}
+
+        def run_val_now(step: int) -> None:
+            nonlocal best_wr
+            if val_res_file.exists():
+                val_res_file.unlink()
+            state_cpu = {k: v.detach().cpu() for k, v in student.state_dict().items()}
+            _atomic_torch_save({"step": step, "state": state_cpu}, val_req_file)
+            while not val_res_file.exists():
+                if prod_proc.poll() is not None:
+                    raise RuntimeError(f"Producer exited during VAL with code {prod_proc.returncode}")
+                time.sleep(0.5)
+            res = json.loads(val_res_file.read_text(encoding="utf-8"))
+            try:
+                val_res_file.unlink()
+            except FileNotFoundError:
+                pass
+            modes_str = " ".join(f"{m.replace('mode_single_', 'S')}:{v}" for m, v in res["by_mode"].items())
+            log_line(
+                f"VAL step={step:05d} | wr={res['wr']:.4f} ({res['wins']}/{res['episodes']}) rnd={res['rnd']:.2f} | "
+                f"{modes_str} | lay_blk={res['lay_blk']} err={res['err']} | bands={res['top_bands']}"
+            )
+            if res["wr"] > best_wr:
+                best_wr = res["wr"]
+                save(out_dir / "best.pt", student, optimizer, cfg, step, best_wr)
+                log_line(f"NEW BEST best.pt at step={step} (wr={best_wr:.4f})")
+
+        if start_step == 0 and bool(cfg.get("eval_initial", True)):
+            run_val_now(0)
+
+        prefetch_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=4)
+
+        def prefetch_loop() -> None:
+            while not stop_event.is_set():
+                ingame_rows: list[dict[str, Any]] = []
+                for tid in range(n_teachers):
+                    ingame_rows.extend(ingame_bufs[tid].sample(batch_per_teacher, rng_s))
+                draft_rows = draft_buf.sample(draft_batch_size, rng_s)
+                prepared = _prepare_batch_cpu(ingame_rows, draft_rows, n_teachers)
                 while not stop_event.is_set():
-                    if val_req_event.is_set():
-                        val_box["result"] = run_validation(
-                            pool, student_eval, val_box["state"], cfg, teacher_dev, band_names
-                        )
-                        val_req_event.clear()
-                        val_done_event.set()
+                    try:
+                        prefetch_q.put(prepared, timeout=0.5)
+                        break
+                    except queue.Full:
                         continue
 
-                    chosen_modes = rng_p.choices(modes, weights=probs, k=seeds_per_wave)
-                    cases = [
-                        {"mode": m, "seed": seed_cursor + i, "split": "distill"}
-                        for i, m in enumerate(chosen_modes)
-                    ]
-                    seed_cursor += seeds_per_wave
+        prefetch_thread = threading.Thread(target=prefetch_loop, name="cpu-prefetch", daemon=True)
+        prefetch_thread.start()
 
-                    t0 = time.perf_counter()
-                    by_teacher: list[dict[tuple[str, int], tuple[list[dict[str, Any]], dict[str, Any]]]] = []
-                    for tid in range(n_teachers):
-                        if stop_event.is_set():
-                            return
-                        eps, ress, _ = pool.collect(
-                            teachers_gpu0[tid],
-                            cases,
-                            version=0,
-                            temperature=1.0,
-                            cap=prep_cap,
-                            training=True,
-                            bf16=bf16,
-                            device=teacher_dev,
-                            skip_failed_rooms=True,
-                        )
-                        by_teacher.append({(r["mode"], r["seed"]): (ep, r) for ep, r in zip(eps, ress)})
+        accum: dict[str, list[torch.Tensor]] = {}
+        t_log = time.perf_counter()
+        for step in range(start_step + 1, total_steps + 1):
+            if prod_proc.poll() is not None:
+                raise RuntimeError(f"Producer exited during training with code {prod_proc.returncode}")
 
-                    draft_added: list[dict[str, Any]] = []
-                    ingame_added: list[list[dict[str, Any]]] = [[] for _ in range(n_teachers)]
-                    for c in cases:
-                        key = (c["mode"], c["seed"])
-                        best_tid = None
-                        best_score = -1e9
-                        for tid in range(n_teachers):
-                            pair = by_teacher[tid].get(key)
-                            if pair is None:
-                                continue
-                            ep, res = pair
-                            if not res.get("victory"):
-                                continue
-                            producer_stats["wins_by_teacher"][tid] += 1
-                            sc = ppo_episode_score(res, rw)
-                            if sc > best_score:
-                                best_score = sc
-                                best_tid = tid
-                            for r in ep:
-                                if r.get("phase") != "BAND_DRAFT":
-                                    ingame_added[tid].append(compact_distill_row(r, tid))
-                        if best_tid is not None:
-                            ep_best, _ = by_teacher[best_tid][key]
-                            for r in ep_best:
-                                if r.get("phase") == "BAND_DRAFT":
-                                    draft_added.append(compact_distill_row(r, best_tid))
-                                    producer_stats["draft_winners"][best_tid] += 1
-                                    break
+            prog = min(1.0, (step - 1) / max(1, total_steps - 1))
+            mult = lr_end_scale + 0.5 * (1.0 - lr_end_scale) * (1.0 + math.cos(math.pi * prog))
+            for g in optimizer.param_groups:
+                g["lr"] = base_lrs[g["name"]] * mult
 
-                    for tid in range(n_teachers):
-                        ingame_bufs[tid].extend(ingame_added[tid])
-                    draft_buf.extend(draft_added)
-                    producer_stats["waves"] += 1
-                    producer_stats["seeds"] += seeds_per_wave
-                    dt = time.perf_counter() - t0
-                    buf_lens = "/".join(str(len(b)) for b in ingame_bufs)
-                    win_str = "/".join(
-                        f"{teacher_specs[i]['name']}:{len(ingame_added[i])}" for i in range(n_teachers)
-                    )
-                    log_line(
-                        f"WAVE {producer_stats['waves']:04d} ({seeds_per_wave} seeds, {dt:.1f}s) | "
-                        f"added_steps=[{win_str}] draft=+{len(draft_added)} | bufs=[{buf_lens}] draft_buf={len(draft_buf)}"
-                    )
-        except Exception as exc:
-            producer_stats["error"] = repr(exc)
-            log_line(f"PRODUCER ERROR: {exc!r}")
-            stop_event.set()
-
-    prod_thread = threading.Thread(target=producer_loop, name="gpu0-teachers", daemon=True)
-    prod_thread.start()
-
-    min_buf = int(cfg.get("min_buffer_per_teacher", 2048))
-    min_draft = int(cfg.get("min_draft_buffer", 16))
-    log_line(f"Waiting for balanced buffers (min_per_teacher={min_buf}, min_draft={min_draft})...")
-    while not stop_event.is_set():
-        if all(len(b) >= min_buf for b in ingame_bufs) and len(draft_buf) >= min_draft:
-            break
-        time.sleep(2.0)
-
-    if stop_event.is_set():
-        raise RuntimeError(f"Producer stopped before training started: {producer_stats['error']}")
-
-    rng_s = random.Random(int(cfg.get("seed", 20261212)) + 1009)
-    batch_per_teacher = int(cfg.get("batch_per_teacher", 128))
-    draft_batch_size = int(cfg.get("draft_batch_size", 64))
-    log_every = int(cfg.get("log_every_steps", 50))
-    val_every = int(cfg.get("val_every_steps", 250))
-    save_every = int(cfg.get("save_every_steps", 250))
-    lr_end_scale = float(cfg.get("lr_end_scale", 0.1))
-    cfg_lrs = cfg.get("learning_rates", {})
-    base_lrs = {g["name"]: float(cfg_lrs.get(g["name"], g["lr"])) for g in optimizer.param_groups}
-
-    def run_val_now(step: int) -> None:
-        nonlocal best_wr
-        val_done_event.clear()
-        val_box["state"] = {k: v.detach().cpu() for k, v in student.state_dict().items()}
-        val_req_event.set()
-        while not val_done_event.wait(timeout=1.0):
-            if stop_event.is_set():
-                return
-        res = val_box.pop("result")
-        modes_str = " ".join(f"{m.replace('mode_single_', 'S')}:{v}" for m, v in res["by_mode"].items())
-        log_line(
-            f"VAL step={step:05d} | wr={res['wr']:.4f} ({res['wins']}/{res['episodes']}) rnd={res['rnd']:.2f} | "
-            f"{modes_str} | lay_blk={res['lay_blk']} err={res['err']} | bands={res['top_bands']}"
-        )
-        if res["wr"] > best_wr:
-            best_wr = res["wr"]
-            save(out_dir / "best.pt", student, optimizer, cfg, step, best_wr)
-            log_line(f"NEW BEST best.pt at step={step} (wr={best_wr:.4f})")
-
-    # Initial baseline VAL
-    if start_step == 0 and bool(cfg.get("eval_initial", True)):
-        run_val_now(0)
-
-    # Async CPU prefetcher so GPU 1 never waits on sampling/collation
-    prefetch_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=4)
-
-    def prefetch_loop() -> None:
-        while not stop_event.is_set():
-            ingame_rows: list[dict[str, Any]] = []
-            for tid in range(n_teachers):
-                ingame_rows.extend(ingame_bufs[tid].sample(batch_per_teacher, rng_s))
-            draft_rows = draft_buf.sample(draft_batch_size, rng_s)
-            prepared = _prepare_batch_cpu(ingame_rows, draft_rows, n_teachers)
-            while not stop_event.is_set():
-                try:
-                    prefetch_q.put(prepared, timeout=0.5)
-                    break
-                except queue.Full:
-                    continue
-
-    prefetch_thread = threading.Thread(target=prefetch_loop, name="cpu-prefetch", daemon=True)
-    prefetch_thread.start()
-
-    accum: dict[str, list[float]] = {}
-    t_log = time.perf_counter()
-    for step in range(start_step + 1, total_steps + 1):
-        if stop_event.is_set():
-            raise RuntimeError(f"Producer failed during training: {producer_stats['error']}")
-
-        # Cosine LR decay
-        prog = min(1.0, (step - 1) / max(1, total_steps - 1))
-        mult = lr_end_scale + 0.5 * (1.0 - lr_end_scale) * (1.0 + math.cos(math.pi * prog))
-        for g in optimizer.param_groups:
-            g["lr"] = base_lrs[g["name"]] * mult
-
-        prepared = prefetch_q.get()
-        optimizer.zero_grad(set_to_none=True)
-        loss, m = compute_distill_loss_prepared(
-            student, teachers_gpu1, prepared, device=student_dev, bf16=bf16, cfg=cfg
-        )
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            [p for p in student.parameters() if p.requires_grad], float(cfg.get("max_grad_norm", 0.5))
-        )
-        optimizer.step()
-
-        for k, v in m.items():
-            accum.setdefault(k, []).append(v)
-
-        if step % log_every == 0 or step == total_steps:
-            dt = time.perf_counter() - t_log
-            t_log = time.perf_counter()
-            mean_str = " ".join(f"{k}={np.mean(vs):.4f}" for k, vs in sorted(accum.items()))
-            lr_actor = next(g["lr"] for g in optimizer.param_groups if g["name"] == "actor")
-            log_line(
-                f"STEP {step:05d}/{total_steps} ({dt:.1f}s) | {mean_str} | lr={lr_actor:.2e} | waves={producer_stats['waves']}"
+            prepared = prefetch_q.get()
+            optimizer.zero_grad(set_to_none=True)
+            loss, m = compute_distill_loss_prepared(
+                student, teachers_gpu1, prepared, device=student_dev, bf16=bf16, cfg=cfg
             )
-            accum.clear()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                [p for p in student.parameters() if p.requires_grad], float(cfg.get("max_grad_norm", 0.5))
+            )
+            optimizer.step()
 
-        if step % save_every == 0 or step == total_steps:
-            save(out_dir / "last.pt", student, optimizer, cfg, step, best_wr)
+            for k, v in m.items():
+                accum.setdefault(k, []).append(v)
 
-        if step % val_every == 0 or step == total_steps:
-            run_val_now(step)
+            if step % log_every == 0 or step == total_steps:
+                dt = time.perf_counter() - t_log
+                t_log = time.perf_counter()
+                mean_str = " ".join(
+                    f"{k}={float(torch.stack(vs).mean().item()):.4f}" for k, vs in sorted(accum.items())
+                )
+                lr_actor = next(g["lr"] for g in optimizer.param_groups if g["name"] == "actor")
+                buf_lens = "/".join(str(len(b)) for b in ingame_bufs)
+                log_line(
+                    f"STEP {step:05d}/{total_steps} ({dt:.1f}s) | {mean_str} | lr={lr_actor:.2e} | "
+                    f"waves={waves_loaded['count']} bufs=[{buf_lens}]"
+                )
+                accum.clear()
 
-    stop_event.set()
-    prod_thread.join(timeout=30.0)
-    log_line(f"Distillation completed at step={total_steps}, best_wr={best_wr:.4f}")
+            if step % save_every == 0 or step == total_steps:
+                save(out_dir / "last.pt", student, optimizer, cfg, step, best_wr)
+
+            if step % val_every == 0 or step == total_steps:
+                run_val_now(step)
+
+        log_line(f"Distillation completed at step={total_steps}, best_wr={best_wr:.4f}")
+    finally:
+        stop_event.set()
+        try:
+            stop_file.write_text("stop", encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            prod_proc.terminate()
+            prod_proc.wait(timeout=15)
+        except Exception:
+            try:
+                prod_proc.kill()
+            except Exception:
+                pass
+        shutil.rmtree(shm_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
