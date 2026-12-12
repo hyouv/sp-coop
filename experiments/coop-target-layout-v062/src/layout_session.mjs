@@ -21,12 +21,15 @@ function cardHasBannedBond(ps,card,bannedBonds) {
   const rec=ps.gd.chess(cid);
   return Array.isArray(rec?.bonds)&&rec.bonds.some(b=>bannedBonds.has(b));
 }
-function applyActionBans(m,ps,own,phase,actions) {
+function applyActionBans(m,ps,own,phase,actions,forceBand=null) {
   const bannedBands=parseEnvSet('ARK_BAN_BANDS');
   const bannedBonds=parseEnvSet('ARK_BAN_BONDS');
-  if(!bannedBands.size&&!bannedBonds.size)return actions;
+  if(!forceBand&&!bannedBands.size&&!bannedBonds.size)return actions;
   let out=actions;
-  if(phase==='BAND_DRAFT'&&bannedBands.size) {
+  if(phase==='BAND_DRAFT'&&forceBand) {
+    const forced=out.filter(a=>a.t==='g.band'&&a.bandId===forceBand);
+    if(forced.length)out=forced;
+  } else if(phase==='BAND_DRAFT'&&bannedBands.size) {
     const legalBands=out.filter(a=>a.t==='g.band'&&!bannedBands.has(a.bandId));
     if(legalBands.length)out=out.filter(a=>a.t!=='g.band'||!bannedBands.has(a.bandId));
   }
@@ -141,12 +144,13 @@ export function layoutSpec(match,ps) {
 }
 
 export class LayoutSession extends RoomSession {
-  reset(...args) {
+  reset(seed,modeId,policyVersion=0,compact=false,forceBand=null) {
+    this.forceBand=forceBand||null;
     this.pending=null;this.layoutFailures=new Map();
     this.layoutStats={attempts:0,complete:0,blocked:0,fallbacks:0,engine_moves:0,empty_ready:0};
     this._teamDetailCache=[null,null,null,null];this._teamDetailKey=null;
     this._teamOwnCache=[null,null,null,null];this._teamOwnKey=null;
-    return super.reset(...args);
+    return super.reset(seed,modeId,policyVersion,compact);
   }
   _next(previous=null) {
     const frame=super._next(previous),m=this.match;
@@ -169,7 +173,7 @@ export class LayoutSession extends RoomSession {
     this.frame.own=own;
     const rawActions=actionsFor(m,ps,pub,own);
     const unrejected=this.rejected.size?rawActions.filter(a=>!this.rejected.has(JSON.stringify(a))):rawActions;
-    this.frame.actions=applyActionBans(m,ps,own,frame.phase,unrejected);
+    this.frame.actions=applyActionBans(m,ps,own,frame.phase,unrejected,this.forceBand);
     frame.own=this.compact?compactOwn(own):own;
     frame.actions=this.frame.actions;
     frame.inventory_schema='full-engine-inventory/1';

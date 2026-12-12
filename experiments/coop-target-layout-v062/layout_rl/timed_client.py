@@ -56,6 +56,11 @@ class TimedRoomClient(OriginalRoomClient):
         return WorkerError(f'JS request timeout after {self.request_timeout:g}s: op={msg.get("op")}, '
             f'node_pid={self.process.pid}, diagnostic={location}')
 
+    def reset(self,seed,mode_id,policy_version=0,compact=False,force_band=None):
+        msg={'op':'reset','seed':int(seed),'modeId':mode_id,'policy_version':int(policy_version),'compact':bool(compact)}
+        if force_band:msg['force_band']=str(force_band)
+        return self.request(msg)
+
     def request(self,msg):
         if msg.get('op')=='reset':self._request_history=[]
         if self.timeout_log_dir:self._request_history.append(deepcopy(dict(msg)))

@@ -43,9 +43,12 @@ def configure(seed):
 
 def validate_config(cfg):
     validate_kl_mode(cfg)
-    if cfg.get('schema')!='target-layout-training/1' or cfg.get('initialization') not in ('random_all','bot600_bc_from_random'):raise ValueError('Unsupported initialization lineage')
+    if cfg.get('schema')!='target-layout-training/1' or cfg.get('initialization') not in ('random_all','bot600_bc_from_random','distill_abcd_from_a_normal'):raise ValueError('Unsupported initialization lineage')
     if cfg.get('model_variant','team') not in ('team','solo'):raise ValueError('Unsupported model_variant')
-    for k in ('ban_bands','ban_bonds'):
+    if cfg.get('route_force_prob') is not None:
+        rfp=cfg['route_force_prob']
+        if not isinstance(rfp,(int,float)) or not np.isfinite(rfp) or rfp<0 or rfp>1:raise ValueError('route_force_prob')
+    for k in ('ban_bands','ban_bonds','route_bands'):
         if cfg.get(k) is not None:
             if not isinstance(cfg[k],list) or any(not isinstance(x,str) or not x.strip() for x in cfg[k]):raise ValueError(k)
     if cfg['training_temperature']!=1 or cfg['break_cycles'] or cfg['cuda_graphs']:raise ValueError('Unsupported sampling or execution change')
@@ -85,7 +88,7 @@ def validate_config(cfg):
         if cfg.get('layout_policy_weight') is not None and (not np.isfinite(cfg['layout_policy_weight']) or cfg['layout_policy_weight']<=0):raise ValueError('layout_policy_weight')
         for k in ('hard_win_policy_weight','hard_boss_policy_weight'):
             if cfg.get(k) is not None and (not isinstance(cfg[k],(int,float)) or not np.isfinite(cfg[k]) or cfg[k]<1):raise ValueError(k)
-        if cfg.get('adv_norm_mode') not in (None,'global','per_mode'):raise ValueError('adv_norm_mode')
+        if cfg.get('adv_norm_mode') not in (None,'global','per_mode','per_mode_band'):raise ValueError('adv_norm_mode')
         if cfg.get('reference_anchor_mode') not in (None,'l2','asymmetric_huber'):raise ValueError('reference_anchor_mode')
         if cfg.get('opening_return_mode') not in (None,'mc','gae'):raise ValueError('opening_return_mode')
         for k in ('opening_entropy_coefficient','opening_entropy_coefficient_end'):
@@ -176,12 +179,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     oldcfg=payload['training_config']
     if warm_restart:
         if payload.get('config')!=cfg['model']:raise ValueError('Warm-restart model architecture differs from checkpoint')
-        if oldcfg.get('schema')!=cfg.get('schema'):raise ValueError('Warm-restart schema differs from checkpoint')
+        if oldcfg.get('schema') not in (cfg.get('schema'),'target-layout-distill/1'):raise ValueError('Warm-restart schema differs from checkpoint')
         if payload['extra'].get('initialization')!=cfg.get('initialization'):raise ValueError('Warm-restart initialization lineage differs from checkpoint')
     else:
         # Runtime concurrency and the final update bound may change; optimization semantics may not.
         mutable={'workers','min_batch','batch_ms','updates'}
-        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates','reward','win_replay','learning_rates','actor_lr_end','own_lp_weight','model_variant','ban_bands','ban_bonds'}
+        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates','reward','win_replay','learning_rates','actor_lr_end','own_lp_weight','model_variant','ban_bands','ban_bonds','route_bands','route_force_prob'}
         if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
         if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
     if cfg['initialization']=='bot600_bc_from_random':
@@ -389,7 +392,17 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 before_parameters=parameter_sample(model) if monitored else None
                 rng=np.random.default_rng(cfg['seed']+number)
                 modes=rng.choice(cfg['train_modes'],size=cfg['episodes_per_update'],p=update_cfg['train_probabilities'])
-                cases=[dict(mode=str(m),seed=cfg['train_seed_base']+number*1000+i,split='train',update=number) for i,m in enumerate(modes)]
+                route_bands=[str(x).strip() for x in (cfg.get('route_bands') or ()) if str(x).strip()]
+                route_force_prob=float(cfg.get('route_force_prob',0.0) or 0.0)
+                if route_bands and route_force_prob>0:
+                    n_ep=len(modes)
+                    n_forced=min(n_ep,int(round(n_ep*route_force_prob)))
+                    fb_list=[route_bands[j%len(route_bands)] for j in range(n_forced)]+[None]*(n_ep-n_forced)
+                    fb_order=rng.permutation(n_ep)
+                    cases=[dict(mode=str(m),seed=cfg['train_seed_base']+number*1000+i,split='train',update=number,
+                        **({'force_band':fb_list[int(fb_order[i])]} if fb_list[int(fb_order[i])] else {})) for i,m in enumerate(modes)]
+                else:
+                    cases=[dict(mode=str(m),seed=cfg['train_seed_base']+number*1000+i,split='train',update=number) for i,m in enumerate(modes)]
                 local_cases=cases[rank::world_size] if ddp else cases
                 progress(dict(phase='collecting',update=number,stage=update_cfg.get('stage','full'),
                     train_probabilities=update_cfg['train_probabilities'],

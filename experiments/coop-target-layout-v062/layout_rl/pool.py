@@ -61,7 +61,7 @@ def actor_worker(slot, conn, worker_priority, battle_audit, trace_dir):
             try:
                 sim_time=encode_time=policy_wait=0.
                 tick=time.perf_counter()
-                frame = room.reset(case['seed'], case['mode'], version, compact=True)
+                frame = room.reset(case['seed'], case['mode'], version, compact=True, force_band=case.get('force_band'))
                 sim_time+=time.perf_counter()-tick
                 prep = [0]*4
                 rounds = [-1]*4
