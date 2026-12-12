@@ -108,6 +108,8 @@ def validate_config(cfg):
             raise ValueError('Round team/personal GAE requires on-policy team rollouts and independent LP coefficients')
         expected.update(prep_decision=0.,round_progress=.03,late_round_progress=.05,
                         lp_loss_fraction=-.10,personal_lp_loss_fraction=-.30)
+        if 'death_base' in cfg['reward']:
+            expected.update(death_base=-.20,death_per_round=-.05,death_cap=-.50)
         if any(cfg.get(k,1.)!=1. for k in ('hard_win_policy_weight','hard_boss_policy_weight')):
             raise ValueError('Outcome weighting is disabled for round team/personal GAE')
     rw=cfg['reward']

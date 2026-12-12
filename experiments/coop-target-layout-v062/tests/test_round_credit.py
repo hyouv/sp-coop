@@ -110,3 +110,37 @@ class RoundCredit(unittest.TestCase):
             resumed,restored,_,_=load(path,f.catalog,'cpu')
             self.assertEqual(len(restored.state),len(opt.state))
             self.assertTrue(torch.equal(resumed.critic_personal[-1].weight,m.critic_personal[-1].weight))
+
+    def test_v4_elimination_credit_and_schedule(self):
+        from layout_rl.training_checks import result_diagnostics
+        cfg = json.loads((ROOT/'config/ppo-coop-v4-m0-ddp2-hard-abyss-v4.json').read_text())
+        validate_config(cfg)
+        self.assertTrue(repo.schedule(cfg,20)['critic_only'])
+        self.assertFalse(repo.schedule(cfg,21)['critic_only'])
+        for victory, deaths in [(True,[9,13,14,None]), (False,[9,13,13,13])]:
+            ep = [step(0,9), step(0,9), step(1,9), step(1,13), step(2,13), step(3,13)]
+            if victory:
+                ep += [step(2,14),step(3,14)]
+            for r in ep:
+                r.update(team_lp_loss_fraction=0., personal_loss_fractions=[0.]*4,
+                         seat_lp_loss_fractions=[0.]*4, timeouts_by_seat=[0]*4, repeat_states_by_seat=[0]*4)
+            ep[-1]['done'] = True
+            result = dict(ep[-1], victory=victory, hidden_cleared=False, rounds_passed=14 if victory else 12,
+                          boss_round=14, eliminated_rounds_by_seat=deaths)
+            repo.reweight_rooms([ep],[result],config())
+            repo.advantages([ep],config())
+            shared = [r['team_return'] for r in ep]
+            repo.reweight_rooms([ep],[result],cfg)
+            repo.advantages([ep],cfg)
+            self.assertEqual([r['team_return'] for r in ep],shared)
+            self.assertEqual(ep[0]['seat_rewards'],[0.]*4)
+            self.assertEqual(ep[1]['seat_rewards'],[-.4,0.,0.,0.])
+            self.assertAlmostEqual(ep[1]['personal_return'],-.4)
+            self.assertAlmostEqual(ep[0]['personal_return'],-.4*.995)
+            self.assertEqual(ep[3]['seat_rewards'],[0.,-.2,0.,0.])
+            self.assertAlmostEqual(ep[5]['personal_return'],0. if victory else -.2)
+            total = -.6 if victory else -1.
+            self.assertAlmostEqual(sum(r['reward_components']['death'] for r in ep),total/4)
+            self.assertAlmostEqual(result_diagnostics([result],cfg)['reward_totals']['death'],total/4)
+        capped = dict(result,eliminated_rounds_by_seat=[5,7,14,15])
+        self.assertEqual(repo.elimination_penalties(capped,cfg['reward']),{0:-.5,1:-.5})

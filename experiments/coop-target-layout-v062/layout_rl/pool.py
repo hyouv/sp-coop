@@ -85,6 +85,8 @@ def actor_worker(slot, conn, worker_priority, battle_audit, trace_dir):
                             forced=forced,rejected=rejected,steps=steps,timeouts=len(penalized),
                             timeouts_by_seat=[sum(1 for s,_ in penalized if s==i) for i in range(4)],
                             **reward_tracker.fields(),
+                            eliminated_rounds_by_seat=frame.get('eliminatedRoundsBySeat'),
+                            boss_round=frame.get('bossRound'),
                             **cooperation.fields(),
                             final_round=int(frame.get('round',global_round)),last_decision_phase=last_phase,
                             boss_damage_ratio=frame.get('bossDmgRatio'),round_starts=round_starts,

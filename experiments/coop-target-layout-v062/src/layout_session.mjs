@@ -174,6 +174,8 @@ export class LayoutSession extends RoomSession {
     }
     if(frame.terminal) {
       frame.layout_stats=this.layoutStats;
+      frame.eliminatedRoundsBySeat=m.order.map(p=>p.eliminatedRound);
+      frame.bossRound=m.gd.bossRound;
       frame.reward_public={round:m.round,players:m.publicView().players.map(p=>({seat:p.seat,lp:p.lp}))};
       frame.settlement=this.summary;frame.bossId=m.bossId;
       frame.hiddenReached=m.round>=m.gd.hiddenRound;frame.hiddenCleared=frame.roundsPassed>=m.gd.hiddenRound;

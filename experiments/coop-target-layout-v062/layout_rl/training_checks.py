@@ -50,7 +50,7 @@ def result_diagnostics(results,cfg):
     dual=cfg.get('credit_assignment') == MODE_V3
     penalty_divisor=divisor*4 if cfg.get('credit_assignment') in (MODE_V2,MODE_V3) else divisor
     components=Counter();bands=Counter();combos=Counter();actions=Counter();overlaps=[];lp_gaps=[]
-    from .repository_ppo import progress_reward
+    from .repository_ppo import elimination_penalties, progress_reward
     for result in results:
         boss_r=float(rw.get('boss_damage',0.))*max(0.,min(1.,float(result.get('boss_damage_ratio') or 0.)))
         components.update(dict(prep=rw['prep_decision']*result.get('prep_decisions',0)/penalty_divisor,
@@ -62,6 +62,8 @@ def result_diagnostics(results,cfg):
             terminal=rw['victory'] if result['victory'] else rw['failure'],hidden=rw['hidden_clear']*result['hidden_cleared']))
         if dual:
             components['personal_lp']+=rw['personal_lp_loss_fraction']*sum(result['personal_loss_fractions'])/4
+            if 'death_base' in rw:
+                components['death'] += sum(elimination_penalties(result, rw).values()) / 4
         if result.get('seat_lp_loss_fractions'):
             fr=[float(x) for x in result['seat_lp_loss_fractions']]
             lp_gaps.append(max(fr)-min(fr))

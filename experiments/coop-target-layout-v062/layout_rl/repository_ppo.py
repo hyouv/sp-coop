@@ -288,6 +288,21 @@ def progress_reward(prev_progress,next_progress,rw):
     return sum(late if r>=late_start else base for r in range(prev_progress+1,next_progress+1))
 
 
+def elimination_penalties(result, rw):
+    # Use engine settlement, including the last round of a team wipe.
+    rounds = result.get('eliminated_rounds_by_seat')
+    boss = result.get('boss_round')
+    if not rounds or len(rounds) != 4 or not isinstance(boss, int) or boss < 1:
+        raise ValueError('Missing four-seat elimination rounds or boss round')
+    penalties = {}
+    for seat, rnd in enumerate(rounds):
+        if rnd is None or rnd >= boss:
+            continue
+        early = boss - 1 - rnd
+        penalties[seat] = max(rw['death_cap'], rw['death_base'] + early * rw['death_per_round'])
+    return penalties
+
+
 def reweight_rooms(episodes,results,cfg):
     """Apply the repository reward constants to complete four-seat trajectories.
 
@@ -327,6 +342,19 @@ def reweight_rooms(episodes,results,cfg):
         aux_victory=1.0 if result.get('victory') else 0.0
         aux_rounds=min(14.0,float(result.get('rounds_passed',0)))/14.0
         aux_boss_dmg=boss_dmg_ratio if result.get('boss_damage_ratio') is not None else (1.0 if result.get('victory') else 0.0)
+        # Each penalty belongs to the eliminated seat's last decision in
+        # the combat round, even if teammates keep acting for many rounds.
+        death_by_index = {}
+        if dual and 'death_base' in rw:
+            deaths = elimination_penalties(result, rw)
+            for idx in range(len(ep)-1, -1, -1):
+                if not deaths:
+                    break
+                s = ep[idx]['seat']
+                if s in deaths and ep[idx]['round'] == result['eliminated_rounds_by_seat'][s]:
+                    death_by_index[idx] = deaths.pop(s)
+            if deaths:
+                raise ValueError(f'No decision in elimination round for seats {list(deaths)}')
         seat_round_lp_start={}
         for tr in ep:
             s_i=tr.get('seat');r_i=int(tr.get('round',0))
@@ -382,6 +410,9 @@ def reweight_rooms(episodes,results,cfg):
                         repeat=rw['repeat_state']*delta_repeats[s]/divisor,
                         own_lp=lp_scale*personal_lp_coef*delta_seat_lp[s])
                     for s in range(4)]
+                if dual and 'death_base' in rw:
+                    for s, c in enumerate(seat_components):
+                        c['death'] = death_by_index.get(i, 0.) if s == seat else 0.
                 seat_rewards=[sum(c.values()) for c in seat_components]
                 avg_private={k:sum(seat_components[s][k] for s in range(4))/4 for k in ('prep','forced','repeat','own_lp')}
                 components=dict(
@@ -391,6 +422,8 @@ def reweight_rooms(episodes,results,cfg):
                     own_lp=avg_private['own_lp'],team_lp=shared_components['team_lp'],
                     boss_damage=shared_components['boss_damage'],
                     terminal=shared_components['terminal'],hidden=shared_components['hidden'])
+                if dual and 'death_base' in rw:
+                    components['death'] = death_by_index.get(i, 0.) / 4
                 tr.update(reward=shared_reward+sum(seat_rewards)/4,reward_components=components,
                     shared_reward=shared_reward,seat_rewards=seat_rewards,seat_reward_components=seat_components,
                     policy_weight=ep_pol_w,round_end=delta>0,discount=rw['round_discount']**delta,band=ep_band,forced_band=ep_forced_band,**aux_fields)
