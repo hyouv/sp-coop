@@ -92,7 +92,62 @@ def advantages(episodes,cfg,*,distributed=True):
     if distributed and is_dist():
         import torch.distributed as dist
         dist_dev=torch.device(f'cuda:{torch.cuda.current_device()}') if (dist.get_backend()=='nccl' and torch.cuda.is_available()) else torch.device('cpu')
-        if cfg.get('adv_norm_mode','global')=='per_mode':
+        if cfg.get('adv_norm_mode','global')=='per_mode_band':
+            mode_list=list(dict.fromkeys(list(cfg.get('train_modes') or [])+['default']))
+            band_list=list(dict.fromkeys(list(cfg.get('route_bands') or [])+['__OTHER__','__OPEN__']))
+            keys=[(m,b,False) for m in mode_list for b in band_list if b!='__OPEN__']+[(m,'__OPEN__',True) for m in mode_list]
+            key_to_idx={k:idx for idx,k in enumerate(keys)}
+            strata={idx:[] for idx in range(len(keys))}
+            for i,r in enumerate(flat):
+                if r.get('phase')=='BAND_DRAFT' and r.get('forced_band'):
+                    adv[i]=0.0
+                    continue
+                is_open=r['a_type'] in OPENING
+                m_key=r.get('mode','default')
+                if m_key not in mode_list:m_key='default'
+                if is_open:
+                    k=(m_key,'__OPEN__',True)
+                else:
+                    b_key=str(r.get('band') or '')
+                    k=(m_key,b_key if b_key in band_list else '__OTHER__',False)
+                strata[key_to_idx[k]].append(i)
+            stats=torch.zeros((len(keys),3),dtype=torch.float64,device=dist_dev)
+            for idx,idxs in strata.items():
+                if idxs:
+                    g=adv[idxs].double()
+                    stats[idx,0]=len(idxs);stats[idx,1]=g.sum();stats[idx,2]=(g*g).sum()
+            dist.all_reduce(stats,op=dist.ReduceOp.SUM)
+            stats_cpu=stats.cpu()
+            leftovers={False:[],True:[]}
+            for idx,(_,_,is_open) in enumerate(keys):
+                cnt=float(stats_cpu[idx,0]);idxs=strata[idx]
+                if cnt>=2:
+                    if idxs:
+                        mean=float(stats_cpu[idx,1])/cnt
+                        var=max(0.0,(float(stats_cpu[idx,2])-cnt*mean*mean)/max(1.0,cnt-1.0))
+                        std=math.sqrt(var);g=adv[idxs]
+                        adv[idxs]=(g-mean)/(std+1e-8) if std>1e-6 else g-mean
+                else:
+                    leftovers[is_open].extend(idxs)
+            lo_stats=torch.zeros((2,3),dtype=torch.float64,device=dist_dev)
+            for oi,is_open in enumerate((False,True)):
+                idxs=leftovers[is_open]
+                if idxs:
+                    g=adv[idxs].double()
+                    lo_stats[oi,0]=len(idxs);lo_stats[oi,1]=g.sum();lo_stats[oi,2]=(g*g).sum()
+            dist.all_reduce(lo_stats,op=dist.ReduceOp.SUM)
+            lo_cpu=lo_stats.cpu()
+            for oi,is_open in enumerate((False,True)):
+                cnt=float(lo_cpu[oi,0]);idxs=leftovers[is_open]
+                if not idxs:continue
+                if cnt>=2:
+                    mean=float(lo_cpu[oi,1])/cnt
+                    var=max(0.0,(float(lo_cpu[oi,2])-cnt*mean*mean)/max(1.0,cnt-1.0))
+                    std=math.sqrt(var);g=adv[idxs]
+                    adv[idxs]=(g-mean)/(std+1e-8) if std>1e-6 else g-mean
+                elif cnt==1:
+                    adv[idxs]=0.0
+        elif cfg.get('adv_norm_mode','global')=='per_mode':
             mode_list=list(dict.fromkeys(list(cfg.get('train_modes') or [])+['default']))
             keys=[(m,o) for m in mode_list for o in (False,True)]
             key_to_idx={k:idx for idx,k in enumerate(keys)}
@@ -166,7 +221,37 @@ def advantages(episodes,cfg,*,distributed=True):
         def _norm_mask(mask):
             group=adv[mask];std=group.std()
             adv[mask]=(group-group.mean())/(std+1e-8) if std>1e-6 else group-group.mean()
-        if cfg.get('adv_norm_mode','global')=='per_mode':
+        if cfg.get('adv_norm_mode','global')=='per_mode_band':
+            strata={}
+            for i,r in enumerate(flat):
+                if r.get('phase')=='BAND_DRAFT' and r.get('forced_band'):
+                    adv[i]=0.0
+                    continue
+                is_open=r['a_type'] in OPENING
+                m_key=r.get('mode','default')
+                b_key='__OPEN__' if is_open else str(r.get('band') or '')
+                strata.setdefault((m_key,b_key,is_open),[]).append(i)
+            mode_leftovers={}
+            for (m_key,_,is_open),idxs in strata.items():
+                if len(idxs)>=2:
+                    m=torch.zeros(len(flat),dtype=torch.bool);m[idxs]=True
+                    _norm_mask(m)
+                else:
+                    mode_leftovers.setdefault((m_key,is_open),[]).extend(idxs)
+            leftovers={False:[],True:[]}
+            for (_,is_open),idxs in mode_leftovers.items():
+                if len(idxs)>=2:
+                    m=torch.zeros(len(flat),dtype=torch.bool);m[idxs]=True
+                    _norm_mask(m)
+                else:
+                    leftovers[is_open].extend(idxs)
+            for is_open,idxs in leftovers.items():
+                if len(idxs)>=2:
+                    m=torch.zeros(len(flat),dtype=torch.bool);m[idxs]=True
+                    _norm_mask(m)
+                elif len(idxs)==1:
+                    adv[idxs[0]]=0.0
+        elif cfg.get('adv_norm_mode','global')=='per_mode':
             strata={}
             for i,r in enumerate(flat):
                 strata.setdefault((r.get('mode','default'),r['a_type'] in OPENING),[]).append(i)
@@ -221,6 +306,9 @@ def reweight_rooms(episodes,results,cfg):
         if not ep or not ep[-1]['done']:raise ValueError('Incomplete room')
         boss_dmg_ratio=max(0.,min(1.,float(result.get('boss_damage_ratio') or 0.)))
         mode_id=str(result.get('mode') or '')
+        _bs=result.get('bands_by_seat') or ()
+        ep_band=str(_bs[0]) if _bs and _bs[0] else ''
+        ep_forced_band=bool(result.get('force_band'))
         is_hard_mode=mode_id in ('mode_multi_hard','mode_multi_abyss') or (
             mode_id.startswith('mode_multi_') and mode_id[11:].isdigit() and int(mode_id[11:])>=11
         ) or (
@@ -295,7 +383,7 @@ def reweight_rooms(episodes,results,cfg):
                     terminal=shared_components['terminal'],hidden=shared_components['hidden'])
                 tr.update(reward=shared_reward+sum(seat_rewards)/4,reward_components=components,
                     shared_reward=shared_reward,seat_rewards=seat_rewards,seat_reward_components=seat_components,
-                    policy_weight=ep_pol_w,round_end=delta>0,discount=rw['round_discount']**delta,**aux_fields)
+                    policy_weight=ep_pol_w,round_end=delta>0,discount=rw['round_discount']**delta,band=ep_band,forced_band=ep_forced_band,**aux_fields)
             else:
                 components=dict(prep=(rw['prep_decision'] if tr['phase']=='PREP' else 0.)/divisor,
                     progress=prog_r,
@@ -305,7 +393,7 @@ def reweight_rooms(episodes,results,cfg):
                     boss_damage=boss_r,
                     terminal=(rw['victory'] if result['victory'] else rw['failure']) if final else 0.,
                     hidden=rw['hidden_clear']*result['hidden_cleared'] if final else 0.)
-                tr.update(reward=sum(components.values()),reward_components=components,policy_weight=ep_pol_w,round_end=delta>0,
+                tr.update(reward=sum(components.values()),reward_components=components,policy_weight=ep_pol_w,round_end=delta>0,band=ep_band,forced_band=ep_forced_band,
                     discount=rw['round_discount']**delta if credit_mode else rw['round_discount'] if delta else 1.,**aux_fields)
 
 

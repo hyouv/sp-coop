@@ -15,7 +15,7 @@ try {
       const q=JSON.parse(line);if(q.op==='close')break;
       let r;
       if(q.op==='hello')r=session.hello();
-      else if(q.op==='reset'){resetHits=patchHits();r=session.reset(q.seed,q.modeId,q.policy_version,!!q.compact);}
+      else if(q.op==='reset'){resetHits=patchHits();r=session.reset(q.seed,q.modeId,q.policy_version,!!q.compact,q.force_band||null);}
       else if(q.op==='step')r=session.step(q);
       else if(q.op==='layout')r=session.layout(q);
       else throw Error('Unknown operation');
