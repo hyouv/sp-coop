@@ -2,7 +2,7 @@
   "schema": "target-layout-training/1",
   "model_variant": "solo",
   "ppo_recipe": "repository-normal-v1",
-  "initialization": "ppo_m0_u020_best_abyss_only",
+  "initialization": "distill_abcd_from_a_normal",
   "seed": 20261214,
   "model": {
     "d_model": 384,
