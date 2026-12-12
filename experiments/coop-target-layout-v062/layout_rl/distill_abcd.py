@@ -24,6 +24,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import random
 import threading
 import time
@@ -61,14 +62,17 @@ def ppo_episode_score(result: dict[str, Any], rw: dict[str, Any]) -> float:
 
 
 def compact_distill_row(row: dict[str, Any], teacher_id: int) -> dict[str, Any]:
-    """Compress a rollout row for low-RAM ring-buffer storage."""
+    """Store compact uncompressed CPU tensors for zero-decompress O(1) ring-buffer sampling."""
     cat, cont, valid = row_observation(row)
-    packed_obs = pack_rollout_observation(cat, cont, valid)
     item: dict[str, Any] = {
         "kind": row["kind"],
         "phase": row.get("phase", "PREP"),
         "teacher_id": teacher_id,
-        "packed_observation": packed_obs,
+        "obs": (
+            torch.as_tensor(cat, dtype=torch.int16).cpu().contiguous(),
+            torch.as_tensor(cont, dtype=torch.float16).cpu().contiguous(),
+            torch.as_tensor(valid, dtype=torch.bool).cpu().contiguous(),
+        ),
     }
     if row["kind"] == "layout":
         rec = row["layout"]
@@ -89,11 +93,12 @@ def compact_distill_row(row: dict[str, Any], teacher_id: int) -> dict[str, Any]:
 
 
 class RingBuffer:
-    """Thread-safe fixed-capacity FIFO buffer with uniform random sampling."""
+    """Thread-safe O(1) fixed-capacity circular buffer with O(k) uniform random sampling."""
 
     def __init__(self, capacity: int):
         self.capacity = int(capacity)
-        self._buf: deque[dict[str, Any]] = deque(maxlen=self.capacity)
+        self._buf: list[dict[str, Any]] = []
+        self._pos = 0
         self._lock = threading.Lock()
         self.total_added = 0
 
@@ -101,7 +106,14 @@ class RingBuffer:
         if not items:
             return
         with self._lock:
-            self._buf.extend(items)
+            cap = self.capacity
+            buf = self._buf
+            for item in items:
+                if len(buf) < cap:
+                    buf.append(item)
+                else:
+                    buf[self._pos] = item
+                    self._pos = (self._pos + 1) % cap
             self.total_added += len(items)
 
     def __len__(self) -> int:
@@ -114,7 +126,7 @@ class RingBuffer:
             if n == 0:
                 return []
             if n >= k:
-                return rng.sample(self._buf, k)
+                return [self._buf[i] for i in rng.sample(range(n), k)]
             return [self._buf[rng.randrange(n)] for _ in range(k)]
 
 
@@ -137,14 +149,31 @@ def _masked_kl(
     return kl
 
 
-def _collate_economy(rows: list[dict[str, Any]], device: str) -> dict[str, torch.Tensor]:
-    obs = [row_observation(r) for r in rows]
+def _row_obs(r: dict[str, Any]):
+    return r["obs"] if "obs" in r else row_observation(r)
+
+
+def _group_by_teacher(rows: list[dict[str, Any]], n_teachers: int) -> tuple[list[dict[str, Any]], list[tuple[int, int, int]]]:
+    grouped: list[dict[str, Any]] = []
+    slices: list[tuple[int, int, int]] = []
+    for tid in range(n_teachers):
+        s = len(grouped)
+        for r in rows:
+            if r["teacher_id"] == tid:
+                grouped.append(r)
+        if len(grouped) > s:
+            slices.append((tid, s, len(grouped)))
+    return grouped, slices
+
+
+def _collate_economy_cpu(rows: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+    obs = [_row_obs(r) for r in rows]
     cat, cont, valid = pack_observations(obs)
     n = cat.shape[1] // 5
     tensors: dict[str, torch.Tensor] = {
-        "cat_ids": cat.to(device=device, dtype=torch.long, non_blocking=True),
-        "cont_feats": cont.to(device=device, non_blocking=True),
-        "valid_mask": valid.to(device=device, non_blocking=True),
+        "cat_ids": cat.to(dtype=torch.long),
+        "cont_feats": cont,
+        "valid_mask": valid,
     }
     for k in MASK_KEYS:
         if k in ("src_mask", "tgt_mask"):
@@ -153,10 +182,33 @@ def _collate_economy(rows: list[dict[str, Any]], device: str) -> dict[str, torch
             val = torch.stack([r[k] for r in rows])
         else:
             val = torch.tensor([bool(r[k]) for r in rows], dtype=torch.bool)
-        tensors[k] = val.to(device=device, non_blocking=True)
+        tensors[k] = val
     for k in ACTION_KEYS:
-        tensors[k] = torch.tensor([int(r[k]) for r in rows], dtype=torch.long, device=device)
+        tensors[k] = torch.tensor([int(r[k]) for r in rows], dtype=torch.long)
     return tensors
+
+
+def _prepare_batch_cpu(
+    ingame_rows: list[dict[str, Any]],
+    draft_rows: list[dict[str, Any]],
+    n_teachers: int,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    econ_raw = [r for r in ingame_rows if r["kind"] == "economy"]
+    if econ_raw:
+        econ_rows, econ_slices = _group_by_teacher(econ_raw, n_teachers)
+        out["econ"] = (_collate_economy_cpu(econ_rows), econ_slices, len(econ_rows))
+    lay_raw = [r for r in ingame_rows if r["kind"] == "layout" and len(r["layout"]["choices"]) > 0]
+    if lay_raw:
+        lay_rows, lay_slices = _group_by_teacher(lay_raw, n_teachers)
+        cat, cont, valid = pack_observations([_row_obs(r) for r in lay_rows])
+        recs = [r["layout"] for r in lay_rows]
+        lengths = torch.tensor([len(r["choices"]) for r in recs], dtype=torch.float32).clamp_min(1.0)
+        out["lay"] = (cat.to(dtype=torch.long), cont, valid, recs, lengths, lay_slices, len(lay_rows))
+    if draft_rows:
+        d_rows, d_slices = _group_by_teacher(draft_rows, n_teachers)
+        out["draft"] = (_collate_economy_cpu(d_rows), d_slices, len(d_rows))
+    return out
 
 
 def _forward_economy_logits(model, tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -249,17 +301,16 @@ def _forward_layout_logits(
     return steps_out, val_logits, aux_raw
 
 
-def compute_distill_loss(
+def compute_distill_loss_prepared(
     student,
     teachers: list[Any],
-    ingame_rows: list[dict[str, Any]],
-    draft_rows: list[dict[str, Any]],
+    prepared: dict[str, Any],
     *,
     device: str,
     bf16: bool,
     cfg: dict[str, Any],
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute exact Soft-KL distillation loss across economy, layout, draft, value, and aux."""
+    """Compute exact Soft-KL distillation loss with 1 batched student forward per head group."""
     kl_temp = float(cfg.get("kl_temperature", 1.0))
     draft_w = float(cfg.get("draft_loss_weight", 1.0))
     layout_w = float(cfg.get("layout_loss_weight", 1.0))
@@ -270,34 +321,31 @@ def compute_distill_loss(
     total_loss = torch.zeros((), device=device, dtype=torch.float32)
     metrics: dict[str, float] = {}
 
-    # 1. In-game economy rows (grouped by teacher_id for frozen teacher forward)
-    econ_rows = [r for r in ingame_rows if r["kind"] == "economy"]
-    if econ_rows:
+    # 1. In-game economy rows (1 batched student forward + per-teacher frozen forwards on slices)
+    if "econ" in prepared:
+        cpu_t, econ_slices, n_econ = prepared["econ"]
+        tensors = {k: v.to(device=device, non_blocking=True) for k, v in cpu_t.items()}
+        with amp_autocast(device, bf16):
+            s_out = _forward_economy_logits(student, tensors)
         econ_kl_sum = torch.zeros((), device=device, dtype=torch.float32)
         val_kl_sum = torch.zeros((), device=device, dtype=torch.float32)
         aux_mse_sum = torch.zeros((), device=device, dtype=torch.float32)
-        n_econ = len(econ_rows)
-        for tid in range(len(teachers)):
-            sub = [r for r in econ_rows if r["teacher_id"] == tid]
-            if not sub:
-                continue
-            tensors = _collate_economy(sub, device)
+        for tid, s, e in econ_slices:
+            sub_t = {k: v[s:e] for k, v in tensors.items()}
             with torch.no_grad(), amp_autocast(device, bf16):
-                t_out = _forward_economy_logits(teachers[tid], tensors)
-            with amp_autocast(device, bf16):
-                s_out = _forward_economy_logits(student, tensors)
+                t_out = _forward_economy_logits(teachers[tid], sub_t)
             kl_sample = (
-                _masked_kl(t_out["type_logits"], s_out["type_logits"], tensors["type_mask"], temp=kl_temp)
-                + _masked_kl(t_out["src_logits"], s_out["src_logits"], tensors["src_mask"], tensors["has_src"], temp=kl_temp)
-                + _masked_kl(t_out["band_logits"], s_out["band_logits"], tensors["band_mask"], tensors["has_band"], temp=kl_temp)
-                + _masked_kl(t_out["tgt_logits"], s_out["tgt_logits"], tensors["tgt_mask"], tensors["has_tgt"], temp=kl_temp)
-                + _masked_kl(t_out["opt_logits"], s_out["opt_logits"], tensors["opt_mask"], tensors["has_opt"], temp=kl_temp)
+                _masked_kl(t_out["type_logits"], s_out["type_logits"][s:e], sub_t["type_mask"], temp=kl_temp)
+                + _masked_kl(t_out["src_logits"], s_out["src_logits"][s:e], sub_t["src_mask"], sub_t["has_src"], temp=kl_temp)
+                + _masked_kl(t_out["band_logits"], s_out["band_logits"][s:e], sub_t["band_mask"], sub_t["has_band"], temp=kl_temp)
+                + _masked_kl(t_out["tgt_logits"], s_out["tgt_logits"][s:e], sub_t["tgt_mask"], sub_t["has_tgt"], temp=kl_temp)
+                + _masked_kl(t_out["opt_logits"], s_out["opt_logits"][s:e], sub_t["opt_mask"], sub_t["has_opt"], temp=kl_temp)
             )
             econ_kl_sum = econ_kl_sum + kl_sample.sum()
             t_v = F.log_softmax(t_out["val_logits"].float(), dim=-1)
-            s_v = F.log_softmax(s_out["val_logits"].float(), dim=-1)
+            s_v = F.log_softmax(s_out["val_logits"][s:e].float(), dim=-1)
             val_kl_sum = val_kl_sum + (t_v.exp() * (t_v - s_v)).sum(dim=-1).sum()
-            aux_mse_sum = aux_mse_sum + F.mse_loss(s_out["aux_raw"].float(), t_out["aux_raw"].float(), reduction="sum") / 4.0
+            aux_mse_sum = aux_mse_sum + F.mse_loss(s_out["aux_raw"][s:e].float(), t_out["aux_raw"].float(), reduction="sum") / 4.0
         econ_kl = econ_kl_sum / n_econ
         val_kl = val_kl_sum / n_econ
         aux_mse = aux_mse_sum / n_econ
@@ -306,61 +354,52 @@ def compute_distill_loss(
         metrics["val_kl"] = float(val_kl.detach())
         metrics["aux_mse"] = float(aux_mse.detach())
 
-    # 2. In-game layout rows
-    lay_rows = [r for r in ingame_rows if r["kind"] == "layout" and len(r["layout"]["choices"]) > 0]
-    if lay_rows:
+    # 2. In-game layout rows (1 batched student forward + per-teacher frozen forwards on slices)
+    if "lay" in prepared:
+        cat_c, cont_c, valid_c, recs, lengths_c, lay_slices, n_lay = prepared["lay"]
+        cat = cat_c.to(device=device, non_blocking=True)
+        cont = cont_c.to(device=device, non_blocking=True)
+        valid = valid_c.to(device=device, non_blocking=True)
+        lengths = lengths_c.to(device=device, non_blocking=True)
+        with amp_autocast(device, bf16):
+            s_steps, s_val_logits, _ = _forward_layout_logits(student, cat, cont, valid, recs)
         lay_kl_sum = torch.zeros((), device=device, dtype=torch.float32)
         lay_val_sum = torch.zeros((), device=device, dtype=torch.float32)
-        n_lay = len(lay_rows)
-        for tid in range(len(teachers)):
-            sub = [r for r in lay_rows if r["teacher_id"] == tid]
-            if not sub:
-                continue
-            obs = [row_observation(r) for r in sub]
-            cat, cont, valid = pack_observations(obs)
-            cat = cat.to(device=device, dtype=torch.long, non_blocking=True)
-            cont = cont.to(device=device, non_blocking=True)
-            valid = valid.to(device=device, non_blocking=True)
-            recs = [r["layout"] for r in sub]
-            lengths = torch.tensor([len(r["choices"]) for r in recs], dtype=torch.float32, device=device).clamp_min(1.0)
+        for tid, s, e in lay_slices:
             with torch.no_grad(), amp_autocast(device, bf16):
-                t_steps, t_val_logits, _ = _forward_layout_logits(teachers[tid], cat, cont, valid, recs)
-            with amp_autocast(device, bf16):
-                s_steps, s_val_logits, _ = _forward_layout_logits(student, cat, cont, valid, recs)
-            per_ep_kl = torch.zeros(len(sub), device=device, dtype=torch.float32)
+                t_steps, t_val_logits, _ = _forward_layout_logits(teachers[tid], cat[s:e], cont[s:e], valid[s:e], recs[s:e])
+            per_ep_kl = torch.zeros(e - s, device=device, dtype=torch.float32)
             for (t_log, mask, active), (s_log, _, _) in zip(t_steps, s_steps):
-                per_ep_kl = per_ep_kl + _masked_kl(t_log, s_log, mask, active, temp=kl_temp)
-            lay_kl_sum = lay_kl_sum + (per_ep_kl / lengths).sum()
+                per_ep_kl = per_ep_kl + _masked_kl(t_log, s_log[s:e], mask, active, temp=kl_temp)
+            lay_kl_sum = lay_kl_sum + (per_ep_kl / lengths[s:e]).sum()
             t_v = F.log_softmax(t_val_logits.float(), dim=-1)
-            s_v = F.log_softmax(s_val_logits.float(), dim=-1)
+            s_v = F.log_softmax(s_val_logits[s:e].float(), dim=-1)
             lay_val_sum = lay_val_sum + (t_v.exp() * (t_v - s_v)).sum(dim=-1).sum()
         lay_kl = lay_kl_sum / n_lay
         lay_val_kl = lay_val_sum / n_lay
         total_loss = total_loss + layout_w * lay_kl + 0.5 * val_w * lay_val_kl
         metrics["lay_kl"] = float(lay_kl.detach())
 
-    # 3. BAND_DRAFT rows (highest-PPO-score winning teacher per seed)
-    if draft_rows:
+    # 3. BAND_DRAFT rows (1 batched student forward + per-teacher frozen forwards on slices)
+    if "draft" in prepared:
+        cpu_d, d_slices, n_draft = prepared["draft"]
+        tensors = {k: v.to(device=device, non_blocking=True) for k, v in cpu_d.items()}
+        with amp_autocast(device, bf16):
+            s_out = _forward_economy_logits(student, tensors)
         draft_kl_sum = torch.zeros((), device=device, dtype=torch.float32)
         draft_ce_sum = torch.zeros((), device=device, dtype=torch.float32)
-        n_draft = len(draft_rows)
-        for tid in range(len(teachers)):
-            sub = [r for r in draft_rows if r["teacher_id"] == tid]
-            if not sub:
-                continue
-            tensors = _collate_economy(sub, device)
+        for tid, s, e in d_slices:
+            sub_t = {k: v[s:e] for k, v in tensors.items()}
             with torch.no_grad(), amp_autocast(device, bf16):
-                t_out = _forward_economy_logits(teachers[tid], tensors)
-            with amp_autocast(device, bf16):
-                s_out = _forward_economy_logits(student, tensors)
+                t_out = _forward_economy_logits(teachers[tid], sub_t)
             draft_kl_sum = draft_kl_sum + _masked_kl(
-                t_out["band_logits"], s_out["band_logits"], tensors["band_mask"], tensors["has_band"], temp=kl_temp
+                t_out["band_logits"], s_out["band_logits"][s:e], sub_t["band_mask"], sub_t["has_band"], temp=kl_temp
             ).sum()
             if draft_ce_mix > 0.0:
-                s_logp = F.log_softmax(s_out["band_logits"].float().masked_fill(~tensors["band_mask"], -1e9), dim=-1)
-                ar = torch.arange(len(sub), device=device)
-                safe_band = tensors["a_src"].clamp(min=0, max=s_logp.shape[1] - 1)
-                draft_ce_sum = draft_ce_sum + (-s_logp[ar, safe_band] * tensors["has_band"].float()).sum()
+                s_logp = F.log_softmax(s_out["band_logits"][s:e].float().masked_fill(~sub_t["band_mask"], -1e9), dim=-1)
+                ar = torch.arange(e - s, device=device)
+                safe_band = sub_t["a_src"].clamp(min=0, max=s_logp.shape[1] - 1)
+                draft_ce_sum = draft_ce_sum + (-s_logp[ar, safe_band] * sub_t["has_band"].float()).sum()
         draft_kl = draft_kl_sum / n_draft
         draft_ce = draft_ce_sum / n_draft
         total_loss = total_loss + draft_w * ((1.0 - draft_ce_mix) * draft_kl + draft_ce_mix * draft_ce)
@@ -370,7 +409,6 @@ def compute_distill_loss(
 
     metrics["loss"] = float(total_loss.detach())
     return total_loss, metrics
-
 
 def run_validation(
     pool: AsyncGPUPool,
@@ -518,7 +556,7 @@ def main() -> None:
             modes = cfg["train_modes"]
             probs = cfg["train_probabilities"]
             seeds_per_wave = int(cfg.get("seeds_per_wave", 24))
-            seed_cursor = int(cfg.get("train_seed_base", 880000000))
+            seed_cursor = int(cfg.get("train_seed_base", 880000000)) + (start_step * 10 if args.resume else 0)
             rw = cfg["reward"]
             workers = int(cfg.get("workers", 64))
             min_batch = int(cfg.get("min_batch", 48))
@@ -629,7 +667,8 @@ def main() -> None:
     val_every = int(cfg.get("val_every_steps", 250))
     save_every = int(cfg.get("save_every_steps", 250))
     lr_end_scale = float(cfg.get("lr_end_scale", 0.1))
-    base_lrs = {g["name"]: float(g["lr"]) for g in optimizer.param_groups}
+    cfg_lrs = cfg.get("learning_rates", {})
+    base_lrs = {g["name"]: float(cfg_lrs.get(g["name"], g["lr"])) for g in optimizer.param_groups}
 
     def run_val_now(step: int) -> None:
         nonlocal best_wr
@@ -654,6 +693,26 @@ def main() -> None:
     if start_step == 0 and bool(cfg.get("eval_initial", True)):
         run_val_now(0)
 
+    # Async CPU prefetcher so GPU 1 never waits on sampling/collation
+    prefetch_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=4)
+
+    def prefetch_loop() -> None:
+        while not stop_event.is_set():
+            ingame_rows: list[dict[str, Any]] = []
+            for tid in range(n_teachers):
+                ingame_rows.extend(ingame_bufs[tid].sample(batch_per_teacher, rng_s))
+            draft_rows = draft_buf.sample(draft_batch_size, rng_s)
+            prepared = _prepare_batch_cpu(ingame_rows, draft_rows, n_teachers)
+            while not stop_event.is_set():
+                try:
+                    prefetch_q.put(prepared, timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+
+    prefetch_thread = threading.Thread(target=prefetch_loop, name="cpu-prefetch", daemon=True)
+    prefetch_thread.start()
+
     accum: dict[str, list[float]] = {}
     t_log = time.perf_counter()
     for step in range(start_step + 1, total_steps + 1):
@@ -666,15 +725,10 @@ def main() -> None:
         for g in optimizer.param_groups:
             g["lr"] = base_lrs[g["name"]] * mult
 
-        # Strictly balanced 25% x 4 in-game batch + draft batch
-        ingame_rows: list[dict[str, Any]] = []
-        for tid in range(n_teachers):
-            ingame_rows.extend(ingame_bufs[tid].sample(batch_per_teacher, rng_s))
-        draft_rows = draft_buf.sample(draft_batch_size, rng_s)
-
+        prepared = prefetch_q.get()
         optimizer.zero_grad(set_to_none=True)
-        loss, m = compute_distill_loss(
-            student, teachers_gpu1, ingame_rows, draft_rows, device=student_dev, bf16=bf16, cfg=cfg
+        loss, m = compute_distill_loss_prepared(
+            student, teachers_gpu1, prepared, device=student_dev, bf16=bf16, cfg=cfg
         )
         loss.backward()
         torch.nn.utils.clip_grad_norm_(

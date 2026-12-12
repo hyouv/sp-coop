@@ -44,12 +44,12 @@
     "mode_single_20"
   ],
   "train_probabilities": [
-    0.10,
+    0.1,
     0.15,
     0.15,
-    0.20,
-    0.20,
-    0.20
+    0.2,
+    0.2,
+    0.2
   ],
   "eval_modes": [
     "mode_single_10",
@@ -68,10 +68,10 @@
   "min_draft_buffer": 16,
   "batch_per_teacher": 128,
   "draft_batch_size": 64,
-  "total_steps": 4000,
-  "log_every_steps": 50,
-  "val_every_steps": 250,
-  "save_every_steps": 250,
+  "total_steps": 10000,
+  "log_every_steps": 100,
+  "val_every_steps": 500,
+  "save_every_steps": 500,
   "kl_temperature": 1.0,
   "draft_loss_weight": 1.5,
   "draft_ce_mix": 0.1,
@@ -79,10 +79,10 @@
   "value_loss_weight": 0.5,
   "aux_loss_weight": 0.25,
   "learning_rates": {
-    "actor": 1.0e-04,
-    "adapter": 1.0e-04,
-    "layout": 2.0e-04,
-    "critic": 2.0e-04
+    "actor": 0.0001,
+    "adapter": 0.0001,
+    "layout": 0.0002,
+    "critic": 0.0002
   },
   "lr_end_scale": 0.1,
   "weight_decay": 0.0001,
