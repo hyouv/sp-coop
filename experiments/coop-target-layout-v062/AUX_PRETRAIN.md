@@ -69,12 +69,20 @@ C=config/coop-aux-m0.json
 O=runs/coop_aux_m0_20261213
 mkdir -p "$O"
 for rank in 0 1; do
-    CUDA_VISIBLE_DEVICES=$rank python -u -m layout_rl.aux_data --rank "$rank" --output "$O" --config "$C" >"$O/collect$rank.log" 2>&1 &
+    CUDA_VISIBLE_DEVICES=$rank python -u -m layout_rl.aux_data --rank "$rank" --output "$O" --config "$C" >>"$O/collect$rank.log" 2>&1 &
 done
-CUDA_VISIBLE_DEVICES=0 python -u -m layout_rl.aux_train --output "$O" --config "$C" >"$O/train.log" 2>&1 &
-CUDA_VISIBLE_DEVICES=1 python -u -m layout_rl.aux_eval --output "$O" --config "$C" >"$O/eval.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=0 python -u -m layout_rl.aux_train --output "$O" --config "$C" >>"$O/train.log" 2>&1 &
+CUDA_VISIBLE_DEVICES=1 python -u -m layout_rl.aux_eval --output "$O" --config "$C" >>"$O/eval.log" 2>&1 &
 wait
 ```
+
+Run `tail -n 30 -f "$O/summary.log"` to follow one Chinese log in Beijing time.
+The trainer writes progress, validation scope, losses, drift and rollback events.
+Collectors and gameplay evaluation append progress about once a minute and
+record completed shards or results. Gameplay win rates are separate from
+prediction errors. Resuming appends to the existing log. To import pre-upgrade
+training and gameplay history once, run `python -m layout_rl.aux_log "$O"`
+with all writers stopped. This command refuses to overwrite an existing log.
 
 A step in `events.jsonl` corresponds to one training shard, with multiple
 optimizer steps. Read the most recent `trained` event for progress when

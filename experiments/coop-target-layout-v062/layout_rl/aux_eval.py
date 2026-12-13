@@ -9,6 +9,7 @@ import time
 import torch
 
 from .aux_data import cases, initial_model, settings
+from . import aux_log
 from .experiment import atomic_json
 from .gpu_pool import AsyncGPUPool
 from .runtime import ROOT
@@ -25,9 +26,14 @@ def evaluate(model, pool, root, cfg, base, step, split):
     payload = torch.load(cp, map_location='cpu', weights_only=False)
     model.load_state_dict(payload['state_dict'], strict=True)
     del payload
+    label = aux_log.SPLITS[split]
+    name = f'第 {step} 批' if step else '初始模型'
+    report_progress = aux_log.progress_reporter(root, f'实战进度 | {label} · {name}')
     def report(x):
         print(time.strftime('%T'), split, step, x['finished'], '/', x['planned'], flush=True)
+        report_progress(x)
     rooms = cases(cfg, base, split)
+    aux_log.append(root, f'开始实战 | {label} · {name} | 共 {len(rooms)} 局')
     _, results, stats = pool.collect(model, rooms, version=step, temperature=0.,
         cap=base['prep_cap'], bf16=True, device='cuda:0', progress_callback=report)
     if stats['sim_errors'] or len(results) != len(rooms):
@@ -42,6 +48,7 @@ def evaluate(model, pool, root, cfg, base, step, split):
     data = dict(config=cfg, step=step, split=split, by_mode=metrics, wins=stats['wins'],
                 games=len(results), results=sorted(results,key=lambda r:r['seed']))
     atomic_json(path, data)
+    aux_log.append(root, aux_log.gameplay(data))
     print(time.strftime('%T'), split, step, metrics, 'total', stats['win_rate'], flush=True)
     return data
 
@@ -79,6 +86,8 @@ def main(args):
         verdict = dict(selected=best, test_base=a['by_mode'], test_best=b['by_mode'],
                        gains=flips.count(1), losses=flips.count(-1))
         atomic_json(root/'comparison.json', verdict)
+        aux_log.append(root, f'独立测试完成 | 固定验证最佳批次 {best["step"]}（0 为初始模型）'
+                             f' | 相对初始模型，负转胜 {flips.count(1)} 局，胜转负 {flips.count(-1)} 局')
         print('held-out comparison', verdict, flush=True)
 
 
@@ -86,4 +95,9 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
-    main(p.parse_args())
+    args = p.parse_args()
+    try:
+        main(args)
+    except Exception as exc:
+        aux_log.append(args.output, f'实战评估异常 | {exc!r}')
+        raise

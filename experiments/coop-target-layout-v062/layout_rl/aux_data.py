@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from .runtime import DATA, ROOT
+from . import aux_log
 from .bc_batches import map_tensors
 from .checkpoint import load
 from .experiment import configure, digest, source_check
@@ -191,6 +192,7 @@ def collect(args):
     model = initial_model(cfg, base, device).requires_grad_(False)
     def progress(x):
         print(time.strftime('%T'), 'progress', x['finished'], x['planned'], x['actions_per_sec'], flush=True)
+        report_progress(x)
     jobs = [('dev', rank)] + [('train', i) for i in range(rank, cfg['train_shards'], cfg['collectors'])]
     with AsyncGPUPool(cfg['workers'], team=True, min_batch=cfg['workers']*3//5,
                       batch_ms=base['batch_ms'], battle_audit=True) as pool:
@@ -201,6 +203,7 @@ def collect(args):
             if path.exists():
                 continue
             rooms = cases(cfg, base, split, i)
+            report_progress = aux_log.progress_reporter(root, f'采集卡 {rank} | {path.name}')
             eps, results, stats = pool.collect(model, rooms, temperature=1., training=True,
                 cap=base['prep_cap'], bf16=True, device=device, progress_callback=progress)
             by_seed = {r['seed']:(ep,r) for ep,r in zip(eps,results)}
@@ -217,6 +220,7 @@ def collect(args):
                     pickle.dump((case,group), f, protocol=5)
                     n += len(group)
             tmp.replace(path)
+            aux_log.append(root, f'采集卡 {rank} | {path.name} 已写入 | {len(rooms)} 局，{n:,} 条决策记录')
             print(time.strftime('%T'), path.name, 'rows', n, 'rooms', len(rooms),
                   'wins', stats['wins'], 'errors', stats['sim_errors'], flush=True)
             del eps, results, by_seed, ep, result, group
@@ -228,4 +232,9 @@ if __name__ == '__main__':
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--rank', type=int, required=True)
-    collect(parser.parse_args())
+    args = parser.parse_args()
+    try:
+        collect(args)
+    except Exception as exc:
+        aux_log.append(args.output, f'采集卡 {args.rank} 异常 | {exc!r}')
+        raise

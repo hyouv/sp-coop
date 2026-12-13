@@ -10,25 +10,26 @@ import time
 import torch
 
 from .aux_data import initial_model, settings, shard_path, read_shard
+from . import aux_log
 from .aux_objective import batch_for, heads_and_optimizer, objective
 from .checkpoint import save
 from .experiment import atomic_json, source_check
 from .ppo import make_optimizer
 
 
-def log(root, phase, **data):
+def log(root, cfg, phase, **data):
     event = dict(time=time.time(), phase=phase, **data)
     atomic_json(root/'status.json',event)
     with (root/'events.jsonl').open('a') as f:
         print(json.dumps(event,allow_nan=False),file=f)
-    print(time.strftime('%T'),phase,json.dumps(data)[:500],flush=True)
+    print(aux_log.append(root, aux_log.training(event,cfg), event['time']), flush=True)
 
 
 def await_shard(root, cfg, base, split, index):
     path = shard_path(root,split,index)
     start = time.monotonic()
     if not path.exists():
-        log(root,'waiting',file=path.name)
+        log(root,cfg,'waiting',file=path.name)
     while not path.exists():
         if (root/'stop.request').exists():
             return None
@@ -112,25 +113,27 @@ def train(args):
         verify_frozen(model,frozen)
         del state
     params = {g['name']:sum(p.numel() for p in g['params']) for g in opt.param_groups}
-    log(root,'start',resume=done,params=params,frozen=len(frozen),config=cfg,provenance=provenance)
+    log(root,cfg,'start',resume=done,params=params,frozen=len(frozen),config=cfg,provenance=provenance)
     dev = []
     for i in range(cfg['collectors']):
         part = await_shard(root,cfg,base,'dev',i)
         if part is None:
+            log(root,cfg,'stopped',step=done)
             return
         dev.extend(part)
     random.Random(cfg['seed']).shuffle(dev)
     if not done:
         metrics = pass_rows(dev,model,heads,cfg,device)
-        log(root,'dev',step=0,rows=len(dev),metrics=metrics)
+        log(root,cfg,'dev',step=0,rows=len(dev),metrics=metrics)
     for step,(epoch,index) in enumerate(steps,1):
         if step<=done:
             continue
         if (root/'stop.request').exists():
-            log(root,'stopped',step=step-1)
+            log(root,cfg,'stopped',step=step-1)
             return
         rows = await_shard(root,cfg,base,'train',index)
         if rows is None:
+            log(root,cfg,'stopped',step=step-1)
             return
         start = time.monotonic()
         random.Random(cfg['seed']+step).shuffle(rows)
@@ -144,7 +147,7 @@ def train(args):
         metrics = pass_rows(validation,model,heads,cfg,device)
         kl = max(metrics['kl_economy'],metrics['kl_layout'])
         if kl > cfg['kl_limit']:
-            log(root,'rollback',step=step,kl=kl)
+            log(root,cfg,'rollback',step=step,kl=kl)
             with torch.no_grad():
                 for p,old in zip(team['params'],before):
                     p.copy_(old)
@@ -157,12 +160,12 @@ def train(args):
         if publish:
             policy = root/f'policy_{step:04d}.pt'
             os.link(last,policy)
-        log(root,'trained',step=step,epoch=epoch,shard=index,rows=len(rows),
+        log(root,cfg,'trained',step=step,epoch=epoch,shard=index,rows=len(rows),
             rooms_seen=min(step,cfg['train_shards'])*cfg['rooms_per_shard'],dev_rows=len(validation),
             seconds=round(time.monotonic()-start,2),team_lr=team['lr'],
             dev=metrics,train=train_metrics)
         del rows
-    log(root,'finished',step=len(steps))
+    log(root,cfg,'finished',step=len(steps))
 
 
 if __name__=='__main__':
@@ -173,5 +176,5 @@ if __name__=='__main__':
     try:
         train(args)
     except Exception as exc:
-        log(args.output,'error',message=repr(exc))
+        log(args.output,None,'error',message=repr(exc))
         raise
