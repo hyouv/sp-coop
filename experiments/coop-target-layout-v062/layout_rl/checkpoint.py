@@ -21,6 +21,8 @@ def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pendi
         training_config=cfg,extra=dict(update=update,best_score=best,initialization=cfg['initialization'],evaluation_pending=evaluation_pending),rng=rng_state(),
         observation_schema=OBS_SCHEMA,action_schema=ACT_SCHEMA,
         provenance=provenance or {})
+    if cfg.get('coop_aux'):
+        auxiliary_state=dict(heads=optimizer.coop_heads.state_dict())
     if auxiliary_state is not None:
         payload['auxiliary_state']=auxiliary_state
     if cfg.get('seat_sync_interval'):
@@ -47,6 +49,8 @@ def load(path,catalog,device='cuda',restore_rng=False,load_optimizer=True,optimi
         if load_optimizer:raise ValueError('Adding a personal critic requires a warm restart')
         model.enable_personal_critic()
     optimizer,groups=make_optimizer(model,optimizer_cfg if optimizer_cfg is not None else payload['training_config'])
+    if hasattr(optimizer,'coop_heads'):
+        optimizer.coop_heads.load_state_dict(payload['auxiliary_state']['heads'],strict=True)
     if load_optimizer:optimizer.load_state_dict(payload['optimizer'])
     if restore_rng:
         state=payload['rng'];torch.set_rng_state(state['torch']);np.random.set_state(state['numpy']);random.setstate(state['python'])

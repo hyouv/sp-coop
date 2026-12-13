@@ -7,12 +7,16 @@ from .bc_batches import prepare_batch, evaluate_prepared, map_tensors
 from .distributional import two_hot_loss, expected_value
 
 
-def heads_and_optimizer(model, cfg, device):
+def build_heads(model, device):
     # Keep the additional heads separate from deployable TargetPolicy weights.
     def head(width, n):
         return nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 256), nn.GELU(),
                              nn.Linear(256, 3*n + 16))
-    heads = nn.ModuleDict(dict(public=head(model.cfg.d_model, 1), central=head(512, 4))).to(device)
+    return nn.ModuleDict(dict(public=head(model.cfg.d_model, 1), central=head(512, 4))).to(device)
+
+
+def heads_and_optimizer(model, cfg, device):
+    heads = build_heads(model, device)
     groups = {'team':[], 'critic':[], 'heads':list(heads.parameters())}
     for name, p in model.named_parameters():
         p.requires_grad_(name.startswith(('team_', 'critic_')))

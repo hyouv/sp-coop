@@ -40,17 +40,22 @@ def schedule(cfg,number):
         probs=[p/total for p in probs]
     open_ent0=float(cfg.get('opening_entropy_coefficient',0.))
     open_ent1=float(cfg.get('opening_entropy_coefficient_end',open_ent0))
+    reference=cfg['reference_coefficient']
+    if cfg.get('reference_anchor_mode')!='sampled_kl' and reference:
+        reference*=1-min(1.,step/cfg['reference_anneal_updates'])
     return dict(critic_only=critic_only,stage='critic' if critic_only else 'full',
         learning_rates=dict(actor=actor,adapter=actor*adapter_mult,layout=actor*layout_mult,critic=critic),
         entropy_coefficient=cfg['entropy_coefficient']+(cfg['entropy_coefficient_end']-cfg['entropy_coefficient'])*progress,
         strategic_entropy_coefficient=cfg['strategic_entropy_coefficient']+(cfg['strategic_entropy_coefficient_end']-cfg['strategic_entropy_coefficient'])*progress,
         opening_entropy_coefficient=open_ent0+(open_ent1-open_ent0)*progress,
-        reference_coefficient=0. if cfg['reference_coefficient']==0 else cfg['reference_coefficient']*(1-min(1.,step/cfg['reference_anneal_updates'])),
+        reference_coefficient=reference,
         train_probabilities=probs,schedule_progress=progress)
 
 
 def configure_update(model,optimizer,cfg,number):
     current=schedule(cfg,number)
+    if cfg.get('coop_aux'):
+        current['learning_rates']['coop_heads']=cfg['coop_aux']['lr']
     model.configure_trainable(current['stage'])
     # Upstream uses a separate fresh full optimizer after the value-only phase.
     # Only critic state exists before this boundary; reset it once, including on resume.
@@ -522,7 +527,10 @@ def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_
     pol_weights=torch.tensor([float(r.get('policy_weight',1.)) for r in rows],device=device,dtype=row_pol.dtype)
     policy=(row_pol*pol_weights).mean()
     if ref is not None:
-        if cfg.get('reference_anchor_mode','l2')=='asymmetric_huber':
+        if cfg.get('reference_anchor_mode')=='sampled_kl':
+            from .joint_aux import expert_kl
+            anchor=expert_kl(out['log_prob'],old,ref)
+        elif cfg.get('reference_anchor_mode','l2')=='asymmetric_huber':
             raw_anchor=F.smooth_l1_loss(out['log_prob'],ref,reduction='none',beta=2.0)
             w_anchor=torch.where((adv>0)&(out['log_prob'].detach()>ref),0.25,1.0)
             anchor=(raw_anchor*w_anchor).mean()
@@ -585,6 +593,10 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,repl
     metric_keys=('loss','policy','value','aux_loss','aux_victory_acc','entropy','strategic_entropy','reference_penalty','kl','clip_fraction')
     if cfg.get('credit_assignment') == MODE_V3:
         metric_keys+=('team_value_loss','personal_value_loss')
+    joint=cfg.get('coop_aux')
+    if joint:
+        from .joint_aux import cooperative_loss
+        metric_keys+=('coop_public','coop_central')
     group_names=list(groups)
     adv_device=adv.to(device);returns_device=returns.to(device)
     refs_device=refs.to(device) if refs is not None else None
@@ -613,10 +625,14 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,repl
                         subdev=order_device[start+offset:start+offset+len(sub)]
                         batch=next(prefetch) if prefetch else prepare_batch([prepared[int(i)] for i in sub])
                         with amp_autocast(device,cfg['bf16']):
-                            out=evaluate_prepared(model,batch)
+                            out=evaluate_prepared(model,batch,return_features=True) if joint else evaluate_prepared(model,batch)
                             loss,info=objective(out,subrows,adv_device[subdev],returns_device[subdev],cfg,
                                 refs_device[subdev] if refs_device is not None else None,n,nstrat,
                                 value_bins=value_bins,batch=batch,check_finite=False,opening_count=nopen)
+                            if joint:
+                                public,central=cooperative_loss(model,optimizer.coop_heads,batch,out)
+                                loss=loss+joint['coefficient']*(public+central)
+                                info.update(coop_public=public,coop_central=central)
                         old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
                         finite=finite & torch.isfinite(loss.detach()) & torch.isfinite(out['log_prob'].detach()-old).all()
                         if cfg.get('layout_ppo_mode')=='per_operator' and out.get('layout_steps') is not None:
@@ -642,7 +658,9 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,repl
                     for name in group_names:
                         grads=[p.grad.detach().norm() for p in groups[name] if p.grad is not None]
                         norms.append(torch.linalg.vector_norm(torch.stack(grads)) if grads else sums.new_zeros(()).float())
-                    total=torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad],cfg['max_grad_norm'],error_if_nonfinite=False)
+                    trainable=[p for p in model.parameters() if p.requires_grad]
+                    if joint:trainable.extend(groups['coop_heads'])
+                    total=torch.nn.utils.clip_grad_norm_(trainable,cfg['max_grad_norm'],error_if_nonfinite=False)
                     # One host synchronization per optimizer step. Validate losses,
                     # ratios and gradient norms before parameters can be changed.
                     values=torch.cat((sums,torch.stack([total,*norms]).double(),finite.double()[None])).cpu().tolist()

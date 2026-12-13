@@ -70,7 +70,16 @@ def parameter_groups(model,rates):
 
 def make_optimizer(model,cfg):
     groups,parameters=parameter_groups(model,cfg['learning_rates'])
-    return torch.optim.AdamW(parameters,weight_decay=cfg['weight_decay'],eps=cfg['optimizer_eps']),groups
+    optimizer=torch.optim.AdamW(parameters,weight_decay=cfg['weight_decay'],eps=cfg['optimizer_eps'])
+    if cfg.get('coop_aux'):
+        from .aux_objective import build_heads
+        # Sidecar heads share the optimizer, without changing deployable policy keys.
+        with torch.random.fork_rng(devices=[]):
+            optimizer.coop_heads=build_heads(model,next(model.parameters()).device)
+        groups['coop_heads']=list(optimizer.coop_heads.parameters())
+        optimizer.add_param_group(dict(params=groups['coop_heads'],name='coop_heads',
+                                       lr=cfg['coop_aux']['lr'],weight_decay=0.))
+    return optimizer,groups
 
 def evaluate_rows(model,rows,device):
     outputs={}

@@ -90,7 +90,7 @@ def validate_config(cfg):
         for k in ('hard_win_policy_weight','hard_boss_policy_weight'):
             if cfg.get(k) is not None and (not isinstance(cfg[k],(int,float)) or not np.isfinite(cfg[k]) or cfg[k]<1):raise ValueError(k)
         if cfg.get('adv_norm_mode') not in (None,'global','per_mode','per_mode_band'):raise ValueError('adv_norm_mode')
-        if cfg.get('reference_anchor_mode') not in (None,'l2','asymmetric_huber'):raise ValueError('reference_anchor_mode')
+        if cfg.get('reference_anchor_mode') not in (None,'l2','asymmetric_huber','sampled_kl'):raise ValueError('reference_anchor_mode')
         if cfg.get('opening_return_mode') not in (None,'mc','gae'):raise ValueError('opening_return_mode')
         for k in ('opening_entropy_coefficient','opening_entropy_coefficient_end'):
             if cfg.get(k) is not None and (not isinstance(cfg[k],(int,float)) or not np.isfinite(cfg[k]) or cfg[k]<0):raise ValueError(k)
@@ -119,6 +119,13 @@ def validate_config(cfg):
                 not set(allowed)<=json.loads((DATA/'bands.json').read_text()).keys() or
                 cfg.get('ban_bands') or cfg.get('route_force_prob')):
             raise ValueError('Expected four distinct allowed bands without conflicting draft rules')
+    if cfg.get('coop_aux'):
+        joint=cfg['coop_aux']
+        if (cfg.get('credit_assignment')!=MODE_V3 or cfg.get('seat_sync_interval') or
+                cfg.get('paired_win_weight') or cfg['critic_warmup_updates'] or cfg['aux_coefficient'] or
+                cfg['reference_anchor_mode']!='sampled_kl' or cfg['reference_coefficient']<=0 or
+                any(not np.isfinite(joint[k]) or joint[k]<=0 for k in ('coefficient','lr'))):
+            raise ValueError('Cooperative auxiliary PPO requires joint team training and a frozen KL anchor')
     if 'seat_sync_interval' in cfg:
         if (type(cfg['seat_sync_interval']) is not int or cfg['seat_sync_interval']<1
                 or cfg.get('credit_assignment')!=MODE_V3 or cfg['critic_warmup_updates']!=0
@@ -195,6 +202,11 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     ddp=is_dist();rank=get_rank();world_size=get_world_size();is_main=is_main_process()
     provenance=source_check();output=Path(output).resolve();checkpoint=Path(checkpoint).resolve()
     if sum(bool(x) for x in (resume,fork,warm_restart))>1:raise ValueError('Resume, fork, and warm-restart are mutually exclusive')
+    joint=cfg.get('coop_aux')
+    if joint and (ddp or not (warm_restart or resume) or reference_best is not None):
+        raise ValueError('Cooperative auxiliary PPO requires single-process warm start or resume')
+    if joint and warm_restart and digest(checkpoint)!=joint['source_sha256']:
+        raise ValueError('Auxiliary source checkpoint digest changed')
     if cfg.get('seat_sync_interval') and (not (warm_restart or resume) or reference_best is not None):
         raise ValueError('Seat rotation requires a warm restart or its own resume checkpoint')
     if warm_restart and cfg.get('critic_initialization')=='zero_output_after_bc':
@@ -216,7 +228,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 or payload['extra']['update']!=oldcfg.get('critic_warmup_updates')):
             raise ValueError('Expected the frozen expert checkpoint at the end of critic warmup')
         if payload.get('config')!=cfg['model']:raise ValueError('Warm-restart model architecture differs from checkpoint')
-        if oldcfg.get('schema') not in (cfg.get('schema'),'target-layout-distill/1'):raise ValueError('Warm-restart schema differs from checkpoint')
+        if joint:
+            if (oldcfg.get('schema')!='coop-aux-pretrain/1' or payload['extra']['update']!=joint['source_step']
+                    or payload['provenance']['initial_sha256']!=cfg['reference_sha256']
+                    or oldcfg.get('allowed_bands')!=cfg['allowed_bands']):
+                raise ValueError('Unexpected auxiliary pretraining origin')
+        elif oldcfg.get('schema') not in (cfg.get('schema'),'target-layout-distill/1'):raise ValueError('Warm-restart schema differs from checkpoint')
         if payload['extra'].get('initialization')!=cfg.get('initialization'):raise ValueError('Warm-restart initialization lineage differs from checkpoint')
     else:
         # Runtime concurrency and the final update bound may change; optimization semantics may not.
@@ -301,9 +318,14 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
         if not is_main:return
         data=dict(data,pid=os.getpid(),time=time.time());atomic_json(output/'status.json',data)
         with (output/'events.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(data)+'\n')
+        if joint:
+            from .joint_aux import log_progress
+            log_progress(output,data,cfg)
         emit(data)
     def result(data):
         if not is_main:return
+        if joint:
+            data={k:v for k,v in data.items() if k not in ('battle_audit','settlement')}
         with (output/'results.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(data)+'\n')
     def room_error(data):
         err_file=output/('room_errors.jsonl' if is_main else f'room_errors_r{rank}.jsonl')
@@ -371,9 +393,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     local_workers=max(1,cfg['workers']//world_size) if ddp else cfg['workers']
     local_min_batch=min(local_workers,max(1,cfg['min_batch']//world_size)) if ddp else cfg['min_batch']
     trace_dir=(output/'layout_actions') if is_main else (output/f'layout_actions_r{rank}')
+    pool_opts=dict(battle_audit=True) if joint else {}
     stopped_for_plateau=False;last_number=first-1
     try:
-        with (Resources(output) if is_main else nullcontext()),Pool(local_workers,team=True,min_batch=local_min_batch,batch_ms=cfg['batch_ms'],trace_dir=trace_dir) as pool:
+        with (Resources(output) if is_main else nullcontext()),Pool(local_workers,team=True,min_batch=local_min_batch,batch_ms=cfg['batch_ms'],trace_dir=trace_dir,**pool_opts) as pool:
             if resume and reference_best is not None:
                 with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.startswith('cuda') else []):
                     reference,reference_optimizer,_,reference_payload=load(reference_best,get_catalog(DATA),device,restore_rng=False)
@@ -479,6 +502,9 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 episodes,local_results,local_rollout=pool.collect(model,local_cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,
                     result_callback=result if is_main and not paired else None,progress_callback=collection_progress if is_main else None,**collect_opts)
                 check_drafts(local_results)
+                if joint:
+                    from .joint_aux import attach_targets
+                    attach_targets(episodes,local_results)
                 if repository_recipe:reweight_rooms(episodes,local_results,cfg)
                 if paired:
                     from .paired import expert_cases,attach_pairs,pair_summary

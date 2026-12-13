@@ -64,6 +64,9 @@ def prepare_batch(rows):
     if 'personal_return' in rows[0]:
         for key in ('personal_return','team_return'):
             batch[key]=torch.tensor([r[key] for r in rows],dtype=torch.float32)
+    if 'coop_target' in rows[0]:
+        from .joint_aux import pack_targets
+        batch['coop']=pack_targets(rows)
     has_aux=bool(rows) and all(k in r for r in rows for k in AUX_KEYS)
     batch['has_aux']=has_aux
     if has_aux:
