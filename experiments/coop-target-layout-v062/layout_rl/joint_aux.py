@@ -32,18 +32,20 @@ def pack_targets(rows):
                                     for k in targets[0]})
 
 
-def cooperative_loss(model, heads, batch, out):
+def cooperative_loss(model, heads, batch, out, *, train_critic=True):
     if batch['coop'] is None:
         zero = out['log_prob'].new_zeros(())
         return zero, zero
     ix, target = batch['coop']
     public = out['public_features'].index_select(0, ix)
+    actor, _ = task_loss(heads['public'](public), target, 1)
+    if not train_critic:
+        return actor, actor.new_zeros(())
     # As in auxiliary pretraining, keep privileged loss gradients out of the actor.
     cat, cont, valid = (t.index_select(0, ix) for t in batch['observations'])
     n = cat.size(1)//5
     private = model.critic_features(public.detach(), cat[:,n:].long().reshape(len(ix),4,n,-1),
                                    cont[:,n:].reshape(len(ix),4,n,-1), valid[:,n:].reshape(len(ix),4,n))
-    actor, _ = task_loss(heads['public'](public), target, 1)
     critic, _ = task_loss(heads['central'](private), target, 4)
     return actor, critic
 

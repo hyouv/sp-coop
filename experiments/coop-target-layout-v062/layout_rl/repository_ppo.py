@@ -477,14 +477,16 @@ def reference_log_probs(reference,flat,cfg,device):
     return values
 
 
-def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_bins=None,batch=None,check_finite=True,opening_count=None):
+def objective(out,rows,adv,returns,cfg,ref,logical_size,strategic_count,*,value_bins=None,batch=None,check_finite=True,opening_count=None,train_critic=True):
     device=out['log_prob'].device
     old=torch.tensor([float(r['old_log_prob']) for r in rows],device=device)
     raw=out['log_prob']-old
     if check_finite and not torch.isfinite(raw).all():raise FloatingPointError('Nonfinite PPO ratio')
     logratio=raw.clamp(-20.,20.);ratio=logratio.exp();eps=cfg['clip_epsilon']
     kl=.5*logratio.square();clipped=(ratio.sub(1).abs()>eps).float()
-    if cfg.get('credit_assignment') == MODE_V3:
+    if not train_critic:
+        value=team_loss=personal_loss=raw.new_zeros(())
+    elif cfg.get('credit_assignment') == MODE_V3:
         team_loss=two_hot_loss(out['value_logits'],batch['team_return'],value_bins)
         personal_loss=F.mse_loss(out['personal_value'].float(),batch['personal_return'])
         value=team_loss + personal_loss
@@ -605,7 +607,11 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,repl
     if ddp and local_mb%cfg['microbatch']:
         local_mb=max(cfg['microbatch'],(local_mb//cfg['microbatch'])*cfg['microbatch'])
     epoch_n=int(all_reduce_scalar(len(flat),'min',device)) if ddp else len(flat)
+    critic_epochs=cfg.get('critic_epochs',cfg['epochs'])
     for epoch in range(cfg['epochs']):
+        # Skipping both critic graphs leaves grad=None, so AdamW also skips
+        # momentum and weight decay on actor-only passes.
+        train_critic=epoch<critic_epochs
         order=torch.randperm(len(flat))[:epoch_n];order_device=order.to(device)
         epoch_metrics=[];branch_sums={};branch_clips={};branch_counts={}
         # Logical minibatches are divisible by microbatch, so continuous prefetch
@@ -625,12 +631,12 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,repl
                         subdev=order_device[start+offset:start+offset+len(sub)]
                         batch=next(prefetch) if prefetch else prepare_batch([prepared[int(i)] for i in sub])
                         with amp_autocast(device,cfg['bf16']):
-                            out=evaluate_prepared(model,batch,return_features=True) if joint else evaluate_prepared(model,batch)
+                            out=evaluate_prepared(model,batch,compute_value=train_critic,return_features=True) if joint else evaluate_prepared(model,batch)
                             loss,info=objective(out,subrows,adv_device[subdev],returns_device[subdev],cfg,
                                 refs_device[subdev] if refs_device is not None else None,n,nstrat,
-                                value_bins=value_bins,batch=batch,check_finite=False,opening_count=nopen)
+                                value_bins=value_bins,batch=batch,check_finite=False,opening_count=nopen,train_critic=train_critic)
                             if joint:
-                                public,central=cooperative_loss(model,optimizer.coop_heads,batch,out)
+                                public,central=cooperative_loss(model,optimizer.coop_heads,batch,out,train_critic=train_critic)
                                 loss=loss+joint['coefficient']*(public+central)
                                 info.update(coop_public=public,coop_central=central)
                         old=out['log_prob'].new_tensor([r['old_log_prob'] for r in subrows])
@@ -704,6 +710,12 @@ def update(model,optimizer,groups,episodes,cfg,device='cuda',reference=None,repl
         from .win_replay import replay_update
         replay_metrics=replay_update(model,optimizer,groups,replay_buffer,cfg,device=device)
     summary={k:float(np.mean([m[k] for m in metrics])) for k in metrics[0]}
+    if joint:
+        passes=min(critic_epochs,len(epoch_stats))
+        steps=sum(e['minibatches'] for e in epoch_stats[:passes])
+        summary.update(critic_epochs_completed=passes,critic_optimizer_steps=steps)
+        for k in ('value','team_value_loss','personal_value_loss','coop_central','grad_critic'):
+            summary[k]=float(np.mean([m[k] for m in metrics[:steps]]))
     oldvalues=torch.tensor([float(r['value']) for r in flat])
     if ddp:
         # Exact global critic stats across all ranks.

@@ -119,6 +119,10 @@ def validate_config(cfg):
                 not set(allowed)<=json.loads((DATA/'bands.json').read_text()).keys() or
                 cfg.get('ban_bands') or cfg.get('route_force_prob')):
             raise ValueError('Expected four distinct allowed bands without conflicting draft rules')
+    if 'critic_epochs' in cfg:
+        if (not cfg.get('coop_aux') or type(cfg['critic_epochs']) is not int
+                or not 1 <= cfg['critic_epochs'] <= cfg['epochs']):
+            raise ValueError('critic_epochs must be within the joint PPO epoch count')
     if cfg.get('coop_aux'):
         joint=cfg['coop_aux']
         if (cfg.get('credit_assignment')!=MODE_V3 or cfg.get('seat_sync_interval') or
@@ -451,6 +455,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     best=tuple(baseline['score'])
                     if is_main:
                         atomic_json(output/'validation_0000.json',dict(baseline['stats'],reused_from=cfg['baseline_file']))
+                        if joint:
+                            stats=baseline['stats']
+                            with (output/'summary.log').open('a',encoding='utf-8') as f:
+                                f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] VAL u000 (reused) | wr={stats['win_rate']:.4f} ({stats['wins']}/{stats['episodes']})\n")
                         progress(dict(event='baseline_reused',update=0,score=best,source=cfg['baseline_file']))
                 else:best=evaluate(pool,0)
                 if is_main:

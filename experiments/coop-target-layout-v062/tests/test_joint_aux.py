@@ -35,6 +35,14 @@ class JointTraining(unittest.TestCase):
         self.assertTrue(evaluation_due(dict(cfg,updates=27),27))
         self.assertTrue(evaluation_due(dict(cfg,early_eval_updates=[1]),1))
 
+    def test_critic_schedule(self):
+        cfg=self.cfg
+        for number in range(1,cfg['updates']+1):
+            self.assertAlmostEqual(repo.schedule(cfg,number)['learning_rates']['critic'],1e-5)
+        for invalid in (0,4,True,1.5):
+            with self.assertRaises(ValueError):
+                validate_config(dict(cfg,critic_epochs=invalid))
+
     def test_progress_does_not_duplicate_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -74,7 +82,7 @@ class JointTraining(unittest.TestCase):
         model=obj.model
         model.enable_personal_critic()
         rows,_=obj.records()
-        cfg=dict(self.cfg,model=model.cfg.to_dict(),bf16=False,epochs=1,microbatch=2,minibatch=2)
+        cfg=dict(self.cfg,model=model.cfg.to_dict(),bf16=False,microbatch=2,minibatch=2,target_kl=100.)
         for i,row in enumerate(rows):
             row.update(round=8,progress=7,phase='PREP',seat=2,mode='mode_multi_hard',
                        personal_value=0.,seat_rewards=[0.,0.,-.1,0.],shared_reward=1.,done=i==1)
@@ -83,6 +91,12 @@ class JointTraining(unittest.TestCase):
         initial={k:t.clone() for k,t in opt.coop_heads.state_dict().items()}
         current=repo.configure_update(model,opt,cfg,1)
         metrics=repo.update(model,opt,groups,[rows],current,'cpu',reference=model)
+        self.assertEqual(metrics['optimizer_steps'],3)
+        self.assertEqual(metrics['critic_optimizer_steps'],1)
+        self.assertEqual(metrics['critic_epochs_completed'],1)
+        for params,steps in ((groups['critic'],1),(opt.coop_heads.central.parameters(),1),
+                             (opt.coop_heads.public.parameters(),3),(groups['actor'],3)):
+            self.assertEqual({int(opt.state[p]['step']) for p in params if p in opt.state},{steps})
         for key in ('grad_actor','grad_critic','grad_coop_heads','coop_public','coop_central'):
             self.assertGreater(metrics[key],0)
         for head in ('central','public'):
