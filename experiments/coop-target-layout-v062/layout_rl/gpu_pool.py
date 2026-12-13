@@ -12,6 +12,7 @@ import time
 import numpy as np
 import torch
 from .pool import LayoutPool,actor_worker,accrue
+from .seat_cycle import select_policy_batch
 from .observation import pack_observations,pad_pointer_mask
 from .rollout_storage import RolloutArena,BYTES_PER_TOKEN
 
@@ -132,10 +133,14 @@ class AsyncGPUPool(LayoutPool):
         if layout_executor is not None:return predicted,layout_task,elapsed
         return predicted,elapsed
 
-    def collect(self,model,cases,*,version=0,temperature=.7,cap=80,training=False,bf16=False,device='cuda',result_callback=None,progress_callback=None,skip_failed_rooms=False,error_callback=None):
+    def collect(self,model,cases,*,version=0,temperature=.7,cap=80,training=False,bf16=False,device='cuda',result_callback=None,progress_callback=None,skip_failed_rooms=False,error_callback=None,seat_cycle=None):
+        if seat_cycle is not None and (not training or seat_cycle.completed+1!=version):
+            raise ValueError('Unexpected seat cycle during collection')
         if temperature<0 or (training and temperature!=1):raise ValueError('Invalid sampling temperature')
         if device.startswith('cuda') and self.copy_stream is None:
             self.copy_stream=torch.cuda.Stream(device=device);self.inference_stream=torch.cuda.Stream(device=device)
+        if seat_cycle is not None and device.startswith('cuda'):
+            self.inference_stream.wait_stream(torch.cuda.current_stream(device))
         model.eval();queue=deque(cases);inflight=set();ready={};buffers={};samplers={};rounds={};pending=deque();pending_layouts=deque()
         results=[];episodes=[];failures=[];active_cases={};replacement_index=0;items=batches=0;gpu_seconds=0.;peak_ready=peak_pending=0
         observation_raw_bytes=observation_stored_bytes=0;arena=RolloutArena()
@@ -149,9 +154,11 @@ class AsyncGPUPool(LayoutPool):
             self.conns[slot].send(message);inflight.add(slot)
             if training:
                 accrue(buffers[slot],meta['progress'],meta['timeouts'])
-                raw_observation=arena.append(*raw)
+                learn=seat_cycle is None or meta['seat']==seat_cycle.seat
+                # Frozen rows supply the room timeline and boundary values only.
+                raw_observation=arena.append(*raw) if learn else None
                 size=len(raw[0])*BYTES_PER_TOKEN
-                observation_raw_bytes+=size;observation_stored_bytes+=size
+                observation_raw_bytes+=size;observation_stored_bytes+=size if learn else 0
                 buffers[slot].append(dict(meta,raw_observation=raw_observation,
                     old_log_prob=old_lp,value=value,reward=-.0002 if meta['phase']=='PREP' else 0.,done=False,round_end=False,discount=1.,**extra))
         for slot in range(min(self.workers,len(queue))):launch(slot)
@@ -192,6 +199,10 @@ class AsyncGPUPool(LayoutPool):
                         result=msg[2]
                         active_cases.pop(slot,None)
                         result.update(policy_backend='gpu_async',precision='bf16' if bf16 else 'float32')
+                        if seat_cycle is not None:
+                            counts=[0]*4
+                            for row in buffers[slot]:counts[row['seat']]+=1
+                            result['decisions_by_seat']=counts
                         if training:
                             accrue(buffers[slot],min(14,result['rounds_passed']),result['timeouts'],True,result);episodes.append(buffers.pop(slot))
                         else:buffers.pop(slot,None)
@@ -225,9 +236,11 @@ class AsyncGPUPool(LayoutPool):
                     or (not pending and timeout_ready)
                 )
                 if dispatch:
-                    slots=list(ready);observations=[ready.pop(s) for s in slots];ready_since=None
+                    policy,slots=select_policy_batch(ready,model,seat_cycle)
+                    observations=[ready.pop(s) for s in slots]
+                    ready_since=now if ready else None
                     batch=self._prepare(slots,observations,samplers,device)
-                    pending.append((executor.submit(self._predict,model,batch,version,temperature,bf16,device,layout_executor,training),batch));peak_pending=max(peak_pending,len(pending))
+                    pending.append((executor.submit(self._predict,policy,batch,version,temperature,bf16,device,layout_executor,training),batch));peak_pending=max(peak_pending,len(pending))
                 if now-last_event>180:raise TimeoutError('No simulation event for 180 seconds')
                 if now-last_report>=20:
                     if progress_callback:progress_callback(dict(event='rollout_progress',finished=len(results),planned=len(cases),actions=items,

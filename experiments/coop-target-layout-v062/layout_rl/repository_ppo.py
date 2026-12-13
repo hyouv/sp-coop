@@ -67,11 +67,21 @@ def strategic(row):
 def advantages(episodes,cfg,*,distributed=True):
     flat=[];advs=[];returns=[]
     opening_return_mode=cfg.get('opening_return_mode','mc')
+    seat=cfg['learning_seat'] if cfg.get('seat_sync_interval') else None
     for ep in episodes:
         if not ep or not ep[-1]['done']:raise ValueError('Only complete room trajectories are accepted')
         if any(t['done'] for t in ep[:-1]):raise ValueError('Terminal transition inside a room')
         if cfg.get('credit_assignment') == MODE_V3:
             ea,er=round_targets(ep,cfg)
+            if seat is not None:
+                # Keep shared outcomes even after elimination. Filter before
+                # normalization, PPO, reference scoring, critic and auxiliary losses.
+                indices=[i for i,r in enumerate(ep) if r['seat']==seat]
+                if not indices:raise ValueError('Learning seat absent from episode')
+                flat.extend(ep[i] for i in indices)
+                advs.extend(ea[i] for i in indices)
+                returns.extend(er[i] for i in indices)
+                continue
             if cfg.get('paired_win_weight'):
                 from .paired import mix_advantage
                 ea=mix_advantage(ea,ep[0]['paired_win_delta'],cfg)

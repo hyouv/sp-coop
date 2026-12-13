@@ -167,6 +167,8 @@ def format_update_summary(metrics,room_results=None):
     for _i in range(1,31):
         short[f'mode_single_{_i}']=f'N{_i}'
     modes=' '.join(f"{short.get(m,m)}={d.get('wins',0)/max(1,d.get('games',0)):.3f}({d.get('wins',0)}/{d.get('games',0)})" for m,d in bm.items())
+    if 'learning_seat' in metrics:
+        modes+=f" | seat={metrics['learning_seat']} frozen=u{metrics['frozen_at']:03d} learn={metrics['transitions']} sync={int(metrics['synchronized'])}"
     if 'paired' in ro:
         pair=ro['paired']
         modes+=f" | pairs={pair['pairs']} +{pair['gains']}/-{pair['losses']} missing={pair['missing']}"

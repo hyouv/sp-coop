@@ -119,6 +119,11 @@ def validate_config(cfg):
                 not set(allowed)<=json.loads((DATA/'bands.json').read_text()).keys() or
                 cfg.get('ban_bands') or cfg.get('route_force_prob')):
             raise ValueError('Expected four distinct allowed bands without conflicting draft rules')
+    if 'seat_sync_interval' in cfg:
+        if (type(cfg['seat_sync_interval']) is not int or cfg['seat_sync_interval']<1
+                or cfg.get('credit_assignment')!=MODE_V3 or cfg['critic_warmup_updates']!=0
+                or cfg.get('paired_win_weight') or cfg.get('initialization')!='distill_abcd_from_a_normal'):
+            raise ValueError('Seat rotation requires calibrated round critics without paired rollouts')
     if 'paired_win_weight' in cfg:
         if (cfg.get('credit_assignment') != MODE_V3 or cfg['critic_warmup_updates'] != 0
                 or not 0 < cfg['paired_win_weight'] <= 1 or not cfg.get('reference_sha256')
@@ -190,6 +195,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     ddp=is_dist();rank=get_rank();world_size=get_world_size();is_main=is_main_process()
     provenance=source_check();output=Path(output).resolve();checkpoint=Path(checkpoint).resolve()
     if sum(bool(x) for x in (resume,fork,warm_restart))>1:raise ValueError('Resume, fork, and warm-restart are mutually exclusive')
+    if cfg.get('seat_sync_interval') and (not (warm_restart or resume) or reference_best is not None):
+        raise ValueError('Seat rotation requires a warm restart or its own resume checkpoint')
     if warm_restart and cfg.get('critic_initialization')=='zero_output_after_bc':
         raise ValueError('Warm restart must preserve trained critic weights; remove critic_initialization=zero_output_after_bc')
     if resume:
@@ -204,7 +211,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     broadcast_model(model,src=0)
     oldcfg=payload['training_config']
     if warm_restart:
-        if cfg.get('paired_win_weight') and (digest(checkpoint)!=cfg['reference_sha256']
+        if (cfg.get('paired_win_weight') or cfg.get('seat_sync_interval')) and (digest(checkpoint)!=cfg['reference_sha256']
                 or oldcfg.get('credit_assignment')!=MODE_V3
                 or payload['extra']['update']!=oldcfg.get('critic_warmup_updates')):
             raise ValueError('Expected the frozen expert checkpoint at the end of critic warmup')
@@ -227,6 +234,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     best=None if warm_restart else payload['extra']['best_score']
     evaluation_pending=False if warm_restart else bool(payload['extra'].get('evaluation_pending'))
     repository_recipe=cfg.get('ppo_recipe')=='repository-normal-v1'
+    from functools import partial
+    seat_cycle=None
+    if cfg.get('seat_sync_interval'):
+        from .seat_cycle import SeatCycle
+        seat_cycle=SeatCycle(model,cfg['seat_sync_interval'],first-1,payload.get('seat_cycle'))
+    save_learner=partial(save,seat_cycle=seat_cycle)
     bc_reference=None
     replay_buffer=None
     if repository_recipe and (cfg.get('win_replay') or {}).get('enabled'):
@@ -372,10 +385,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     atomic_json(output/'reference_recheck.json',dict(checkpoint=str(reference_best),previous_sha256=reference_hash,
                         checkpoint_update=reference_payload['extra']['update'],win_rate=best,policy_backend=cfg.get('policy_backend')))
                 del reference,reference_optimizer,reference_payload
-                if is_main:save(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
+                if is_main:save_learner(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
             if fork:
                 best=evaluate(pool,first-1)
-                if is_main:save(output/'best.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
+                if is_main:save_learner(output/'best.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
                 if reference_best is not None:
                     # Model construction must not consume the resumed learner RNG stream.
                     with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.startswith('cuda') else []):
@@ -391,13 +404,13 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                             save(output/'best.pt',reference,reference_optimizer,cfg,reference_payload['extra']['update'],best,
                                 provenance=dict(provenance,reference_best=dict(path=str(reference_best),sha256=digest(reference_best))))
                     del reference,reference_optimizer,reference_payload
-                if is_main:save(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
+                if is_main:save_learner(output/'last.pt',model,optimizer,cfg,first-1,best,provenance=provenance)
             if evaluation_pending:
                 number=payload['extra']['update'];score=evaluate(pool,number)
                 if best is None or score>best:
                     best=score
-                    if is_main:save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                if is_main:save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                    if is_main:save_learner(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                if is_main:save_learner(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
             if first==1 and cfg['eval_initial'] and best is None:
                 baseline=None
                 if cfg.get('baseline_file'):
@@ -410,8 +423,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                         progress(dict(event='baseline_reused',update=0,score=best,source=cfg['baseline_file']))
                 else:best=evaluate(pool,0)
                 if is_main:
-                    save(output/'best.pt',model,optimizer,cfg,0,best,provenance=provenance)
-                    save(output/'last.pt',model,optimizer,cfg,0,best,provenance=provenance)
+                    save_learner(output/'best.pt',model,optimizer,cfg,0,best,provenance=provenance)
+                    save_learner(output/'last.pt',model,optimizer,cfg,0,best,provenance=provenance)
             selection=plateau_status(output,cfg) if is_main else None
             if selection:
                 atomic_json(output/'selection-state.json',selection)
@@ -428,6 +441,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 if repository_recipe:
                     from .repository_ppo import configure_update,reweight_rooms
                     update_cfg=configure_update(model,optimizer,cfg,number)
+                seat_info={}
+                if seat_cycle is not None:
+                    seat_info=dict(learning_seat=seat_cycle.seat,frozen_at=seat_cycle.synced)
+                    update_cfg=dict(update_cfg,**seat_info)
                 monitored=number<=cfg.get('early_monitor_updates',0)
                 from .training_checks import memory_check,result_diagnostics,parameter_sample,parameter_changes,critic_check
                 if cfg.get('credit_assignment'):
@@ -446,17 +463,21 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                         **({'force_band':fb_list[int(fb_order[i])]} if fb_list[int(fb_order[i])] else {})) for i,m in enumerate(modes)]
                 else:
                     cases=[dict(mode=str(m),seed=cfg['train_seed_base']+number*1000+i,split='train',update=number) for i,m in enumerate(modes)]
+                if seat_info:
+                    for case in cases:case.update(seat_info)
                 local_cases=cases[rank::world_size] if ddp else cases
-                progress(dict(phase='collecting',update=number,stage=update_cfg.get('stage','full'),
+                progress(dict(phase='collecting',update=number,stage=update_cfg.get('stage','full'),**seat_info,
                     train_probabilities=update_cfg['train_probabilities'],
                     effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
                 if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats(device)
                 def collection_progress(x):
                     if cfg.get('credit_assignment'):x=dict(x,**memory_check(cfg))
-                    progress(dict(x,update=number,phase='collecting'))
+                    progress(dict(x,update=number,phase='collecting',**seat_info))
                 paired=bool(cfg.get('paired_win_weight'))
+                collect_opts=dict(recovery)
+                if seat_cycle is not None:collect_opts['seat_cycle']=seat_cycle
                 episodes,local_results,local_rollout=pool.collect(model,local_cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,
-                    result_callback=result if is_main and not paired else None,progress_callback=collection_progress if is_main else None,**recovery)
+                    result_callback=result if is_main and not paired else None,progress_callback=collection_progress if is_main else None,**collect_opts)
                 check_drafts(local_results)
                 if repository_recipe:reweight_rooms(episodes,local_results,cfg)
                 if paired:
@@ -498,6 +519,14 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference,replay_buffer=replay_buffer,room_results=local_results)
                 else:
                     metrics=update(model,optimizer,groups,episodes,update_cfg,device,reference=bc_reference)
+                if seat_cycle is not None:
+                    counts=[sum(r['decisions_by_seat'][i] for r in room_results) for i in range(4)]
+                    if metrics['transitions']!=counts[seat_cycle.seat]:
+                        raise RuntimeError('Training sample count differs from learning seat decisions')
+                    rollout['decisions_by_seat']=counts
+                    seat_cycle.finish(model,number)
+                    metrics.update(**seat_info,synchronized=seat_cycle.synced==number,
+                                   next_learning_seat=seat_cycle.seat)
                 if monitored:
                     changes=parameter_changes(model,before_parameters)
                     if update_cfg.get('critic_only') and any(changes[k]!=0 for k in ('actor','adapter','layout')):raise RuntimeError('Policy parameters changed during critic-only warmup')
@@ -516,15 +545,15 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     with (output/'summary.log').open('a',encoding='utf-8') as f:f.write(format_update_summary(metrics,room_results)+'\n')
                     progress(dict(event='update',phase='updated',**metrics))
                     if (output/'last.pt').exists():shutil.copy2(output/'last.pt',output/'previous_update.pt')
-                    save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance,evaluation_pending=needs_eval)
+                    save_learner(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance,evaluation_pending=needs_eval)
                 if needs_eval:
                     score=evaluate(pool,number)
                     if best is None or score>best:
                         best=score
-                        if is_main:save(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        if is_main:save_learner(output/'best.pt',model,optimizer,cfg,number,best,provenance=provenance)
                     if is_main:
-                        save(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
-                        save(output/f'update_{number:04d}.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        save_learner(output/'last.pt',model,optimizer,cfg,number,best,provenance=provenance)
+                        save_learner(output/f'update_{number:04d}.pt',model,optimizer,cfg,number,best,provenance=provenance)
                         if replay_buffer is not None and len(replay_buffer)>0 and (replay_buffer.dirty or not (output/'win_replay.pt').exists()):
                             replay_buffer.save(output/'win_replay.pt')
                         selection=plateau_status(output,cfg)

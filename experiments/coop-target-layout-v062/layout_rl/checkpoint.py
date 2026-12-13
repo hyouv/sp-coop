@@ -15,12 +15,15 @@ def rng_state():
     return dict(torch=torch.get_rng_state(),cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
                 numpy=np.random.get_state(),python=random.getstate())
 
-def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pending=False):
+def save(path,model,optimizer,cfg,update,best,*,provenance=None,evaluation_pending=False,seat_cycle=None):
     path=Path(path)
     payload=dict(schema=SCHEMA,config=model.cfg.to_dict(),variant=getattr(model,'variant','team'),state_dict=model.state_dict(),optimizer=optimizer.state_dict(),
         training_config=cfg,extra=dict(update=update,best_score=best,initialization=cfg['initialization'],evaluation_pending=evaluation_pending),rng=rng_state(),
         observation_schema=OBS_SCHEMA,action_schema=ACT_SCHEMA,
         provenance=provenance or {})
+    if cfg.get('seat_sync_interval'):
+        if seat_cycle is None:raise ValueError('Missing seat cycle at save')
+        payload['seat_cycle']=seat_cycle.checkpoint(update)
     temp=path.with_suffix('.tmp')
     torch.save(payload,temp)
     os.replace(temp,path)
