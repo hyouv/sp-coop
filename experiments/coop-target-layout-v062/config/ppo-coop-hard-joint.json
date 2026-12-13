@@ -67,7 +67,7 @@
   ],
   "eval_episodes_per_mode": 128,
   "eval_seed": 1730000000,
-  "eval_every": 10,
+  "eval_every": 20,
   "eval_initial": true,
   "evaluation_bf16": true,
   "prep_cap": 80,
@@ -102,9 +102,7 @@
   "local_penalty_divisor": 1,
   "minimum_available_ram_gib": 4,
   "early_monitor_updates": 5,
-  "early_eval_updates": [
-    1
-  ],
+  "early_eval_updates": [],
   "skip_failed_rooms": true,
   "continue_until_stopped": false,
   "performance": {

@@ -195,6 +195,11 @@ def source_snapshot(output):
         hashes[str(rel)]=digest(dest)
     return hashes
 
+def evaluation_due(cfg,number):
+    return (number % cfg['eval_every'] == 0 or number in cfg.get('early_eval_updates',[])
+            or (not cfg.get('run_until_plateau') and number == cfg['updates']))
+
+
 def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=None,warm_restart=False):
     from contextlib import nullcontext
     from .dist_utils import (is_dist,get_rank,get_world_size,is_main_process,barrier,
@@ -238,6 +243,9 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     else:
         # Runtime concurrency and the final update bound may change; optimization semantics may not.
         mutable={'workers','min_batch','batch_ms','updates'}
+        if resume and joint:
+            # Keep the same validation cases and scores when only cadence changes.
+            mutable.update(('eval_every','early_eval_updates'))
         if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates','reward','win_replay','learning_rates','actor_lr_end','own_lp_weight','model_variant','ban_bands','ban_bonds','route_bands','route_force_prob'}
         if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
         if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
@@ -564,7 +572,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 opt_sec=all_reduce_scalar(time.perf_counter()-start,'max',device) if ddp else (time.perf_counter()-start)
                 peak_gb=all_reduce_scalar(torch.cuda.max_memory_allocated(device)/2**30 if device.startswith('cuda') else 0.,'max',device)
                 metrics.update(update=number,optimizer_seconds=opt_sec,rollout=rollout,peak_cuda_gb=peak_gb)
-                needs_eval=number%cfg['eval_every']==0 or number in cfg.get('early_eval_updates',[]) or (not cfg.get('run_until_plateau') and number==cfg['updates'])
+                needs_eval=evaluation_due(cfg,number)
                 if is_main:
                     with (output/'updates.jsonl').open('a',encoding='utf-8') as f:f.write(json.dumps(metrics)+'\n')
                     from .training_checks import format_update_summary

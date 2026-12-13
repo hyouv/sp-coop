@@ -58,7 +58,7 @@ def expert_kl(current, old, ref):
 
 
 def log_progress(root, event, cfg):
-    from .aux_log import append
+    from .aux_log import entry
     phase = event.get('phase')
     step = event.get('update', 0)
     name = f'第 {step}/{cfg["updates"]} 轮'
@@ -84,4 +84,6 @@ def log_progress(root, event, cfg):
         text = f'训练结束 | {name}'
     else:
         return
-    append(root, text, event['time'])
+    # The PPO trainer already writes one compact summary per update and evaluation.
+    with (root/'progress.log').open('a', encoding='utf-8') as stream:
+        stream.write(entry(text, event['time']))

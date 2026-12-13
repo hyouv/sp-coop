@@ -8,8 +8,8 @@ import test_learning as legacy
 from test_aux_pretrain import fixture
 from layout_rl import repository_ppo as repo
 from layout_rl.checkpoint import load, save
-from layout_rl.experiment import validate_config
-from layout_rl.joint_aux import attach_targets, expert_kl, pack_targets
+from layout_rl.experiment import validate_config, evaluation_due
+from layout_rl.joint_aux import attach_targets, expert_kl, pack_targets, log_progress
 from layout_rl.ppo import make_optimizer
 from layout_rl.runtime import ROOT
 
@@ -27,6 +27,24 @@ class JointTraining(unittest.TestCase):
         self.assertEqual(repo.schedule(cfg,cfg['updates'])['train_probabilities'],[1.])
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,seat_sync_interval=20))
+
+    def test_validation_schedule(self):
+        cfg = self.cfg
+        self.assertEqual([i for i in range(1,cfg['updates']+1) if evaluation_due(cfg,i)],
+                         [20,40,60,80,100,120])
+        self.assertTrue(evaluation_due(dict(cfg,updates=27),27))
+        self.assertTrue(evaluation_due(dict(cfg,early_eval_updates=[1]),1))
+
+    def test_progress_does_not_duplicate_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for event in (dict(event='rollout_progress',phase='collecting',finished=4,planned=80),
+                          dict(event='validation',wins=96,requested_episodes=128,win_rate=.75),
+                          dict(phase='updated',rollout={'win_rate':.5},explained_variance=.4,
+                               coop_public=.4,coop_central=.5,kl=.01,reference_penalty=.02)):
+                log_progress(root,dict(event,time=0,update=2),self.cfg)
+            self.assertFalse((root/'summary.log').exists())
+            self.assertEqual(len((root/'progress.log').read_text().splitlines()),3)
 
     def test_kl_and_gradient_against_exact(self):
         logits=torch.tensor([-.3,.5],requires_grad=True)
