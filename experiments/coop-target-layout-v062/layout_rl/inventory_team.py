@@ -232,15 +232,18 @@ class CoopPolicy(StrongholdPolicyNet):
         team_value=None
         team_value_logits=None
         if compute_value:
-            cp,_=self.critic_encoder(tc,tf,tv)
-            own_v=self.critic_own_proj(h[:,VALUE_CLS_IDX])
-            team_v=self.critic_team_proj(cp)
-            features=torch.cat((own_v,team_v),dim=-1)
+            features=self.critic_features(h[:,VALUE_CLS_IDX],tc,tf,tv)
             if hasattr(self,'critic_personal'):
                 personal_value=self.critic_personal(features).squeeze(-1).float()
             team_value_logits=self.critic_head(features).float()
             team_value=expected_value(team_value_logits,self.value_bins)
         return h,team_value,team_value_logits,personal_value
+
+    def critic_features(self, own, tc, tf, tv):
+        cp,_=self.critic_encoder(tc,tf,tv)
+        own_v=self.critic_own_proj(own)
+        team_v=self.critic_team_proj(cp)
+        return torch.cat((own_v,team_v),dim=-1)
 
     def encode_tokens(self,cat_ids,cont_feats,valid_mask,*,compute_value=True):
         if cat_ids.shape[1]%5 or cat_ids.shape[1]<605:raise ValueError('Expected five inventory view blocks')

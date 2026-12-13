@@ -70,7 +70,7 @@ def prepare_batch(rows):
         for k in AUX_KEYS:batch[k]=torch.tensor([float(r[k]) for r in rows],dtype=torch.float32)
     return batch
 
-def evaluate_prepared(model,batch,*,compute_value=True):
+def evaluate_prepared(model,batch,*,compute_value=True,return_features=False):
     outputs=[];layout_steps=None
     cat,cont,valid=batch['observations']
     h_all=model.encode_tokens(cat,cont,valid,compute_value=compute_value)
@@ -115,6 +115,7 @@ def evaluate_prepared(model,batch,*,compute_value=True):
         if hasattr(model,'critic_personal'):merged['personal_value']=model.predict_personal_values()
         if hasattr(model,'predict_value_logits'):merged['value_logits']=model.predict_value_logits().clone()
         if hasattr(model,'predict_aux'):merged['aux_raw']=model.predict_aux(h_all[:,1])
+    if return_features:merged['public_features']=h_all[:,1]
     if layout_steps is not None:merged['layout_steps']=layout_steps
     return merged
 
