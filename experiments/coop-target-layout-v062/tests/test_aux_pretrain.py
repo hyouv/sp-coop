@@ -24,6 +24,21 @@ def fixture():
 
 
 class AuditTargets(unittest.TestCase):
+    def test_capped_detail_requires_verified_leak_counts(self):
+        result = fixture()
+        result['battle_audit_summary']['truncatedLists'] = 1
+        fields = result['battle_audit'][0]['fields']
+        for pid,n in [('p0',6),('p2',0),('p3',2)]:
+            fields.append(dict(kind='normal',result=dict(perPlayer={pid:dict(countedLeakCount=n)})))
+        fields.append(dict(kind='unite',result=dict(perPlayer={'p0':dict(countedLeakCount=0)})))
+        self.assertEqual(labels(result),labels(fixture()))
+        fields[0]['result']['perPlayer']['p0']['countedLeakCount'] = 5
+        with self.assertRaisesRegex(ValueError, 'Unverified leak count'):
+            labels(result)
+        fields.pop(0)
+        with self.assertRaisesRegex(ValueError, 'Unverified leak count'):
+            labels(result)
+
     def test_rotation_dead_masks_and_overkill(self):
         rounds, future = labels(fixture())
         obs = relative_target(rounds,future,8,2)

@@ -74,7 +74,7 @@ def labels(result):
     Never treat dead players as clean defenders, nor hidden outcomes as R14.
     """
     audit = result['battle_audit_summary']
-    if any(audit[k] for k in ('errors','droppedRounds','droppedFields','truncatedLists','pendingRounds')):
+    if any(audit[k] for k in ('errors','droppedRounds','droppedFields','pendingRounds')):
         raise ValueError(f'Incomplete battle audit: {audit}')
     players = next((r['players'] for r in result['round_starts'] if r['round'] == 10), [])
     r10 = [p for p in players if p['alive']]
@@ -93,6 +93,17 @@ def labels(result):
         before = settlement['before']
         after = {p['seat']:p for p in settlement['after']}
         leaks = {p['playerId']:p['countedLeaks'] for p in before['own']}
+        # The audit caps unit and enemy details. Labels use settlement and
+        # boss scalars only. Cross-check leaks against the uncapped counts
+        # taken before joint defense whenever a detail list hit its cap.
+        if audit['truncatedLists']:
+            counts_by_id = {pid:stats['countedLeakCount']
+                            for f in b['fields'] if f['kind'] == 'normal'
+                            for pid,stats in f['result']['perPlayer'].items()}
+            for p in before['players']:
+                pid = p['playerId']
+                if p['alive'] and counts_by_id.get(pid) != leaks[pid]:
+                    raise ValueError(f'Unverified leak count in round {rnd} for {pid}')
         active, clean, counts, death = [[0.]*4 for _ in range(4)]
         cost = 0.
         for p in before['players']:
@@ -217,6 +228,9 @@ def collect(args):
                     ep, result = by_seed[case['seed']]
                     assert all(result[k] == v for k,v in case.items())
                     group = list(samples(ep, result, base))
+                    if result['battle_audit_summary']['truncatedLists']:
+                        aux_log.append(root, f'采集卡 {rank} | {path.name} 种子 {case["seed"]} | '
+                                       '战斗明细截断，已核对每回合个人漏怪数，保留该局')
                     pickle.dump((case,group), f, protocol=5)
                     n += len(group)
             tmp.replace(path)
