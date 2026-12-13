@@ -72,6 +72,9 @@ def advantages(episodes,cfg,*,distributed=True):
         if any(t['done'] for t in ep[:-1]):raise ValueError('Terminal transition inside a room')
         if cfg.get('credit_assignment') == MODE_V3:
             ea,er=round_targets(ep,cfg)
+            if cfg.get('paired_win_weight'):
+                from .paired import mix_advantage
+                ea=mix_advantage(ea,ep[0]['paired_win_delta'],cfg)
             flat.extend(ep);advs.extend(ea);returns.extend(er)
             continue
         ea=[0.]*len(ep);er=[0.]*len(ep)

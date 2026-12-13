@@ -127,7 +127,7 @@ def evaluation_signature(cfg,checkpoint):
         'layout_rl/inventory_codec.py','layout_rl/geometry.py','layout_rl/distributional.py','layout_rl/observation.py',
         'layout_rl/pool.py','layout_rl/gpu_pool.py','layout_rl/reward_tracking.py']
     files.extend(str(p.relative_to(ROOT)).replace('\\','/') for p in (ROOT/'src').glob('*.mjs'))
-    keys=('workers','min_batch','batch_ms','eval_modes','eval_episodes_per_mode','eval_seed','evaluation_temperature','evaluation_bf16','prep_cap','engine_patch','policy_backend')
+    keys=('workers','min_batch','batch_ms','eval_modes','eval_episodes_per_mode','eval_seed','evaluation_temperature','evaluation_bf16','prep_cap','engine_patch','policy_backend','allowed_bands')
     return dict(checkpoint_sha256=digest(checkpoint),settings={k:cfg.get(k) for k in keys},sources={f:digest(ROOT/f) for f in files},
         host=socket.gethostname(),torch=torch.__version__,gpu=torch.cuda.get_device_name() if torch.cuda.is_available() else None)
 
@@ -167,6 +167,9 @@ def format_update_summary(metrics,room_results=None):
     for _i in range(1,31):
         short[f'mode_single_{_i}']=f'N{_i}'
     modes=' '.join(f"{short.get(m,m)}={d.get('wins',0)/max(1,d.get('games',0)):.3f}({d.get('wins',0)}/{d.get('games',0)})" for m,d in bm.items())
+    if 'paired' in ro:
+        pair=ro['paired']
+        modes+=f" | pairs={pair['pairs']} +{pair['gains']}/-{pair['losses']} missing={pair['missing']}"
     l5,l6=_shop_level_rates(room_results)
     ep=(metrics.get('epoch_statistics') or [{}])[-1]
     bkl=ep.get('branch_kl') or {}

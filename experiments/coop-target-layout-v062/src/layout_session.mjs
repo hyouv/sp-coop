@@ -33,6 +33,11 @@ export function feasibleAction(m,ps,action) {
 }
 
 function applyActionBans(m,ps,own,phase,actions,forceBand=null) {
+  if(phase==='BAND_DRAFT'&&process.env.ARK_ALLOWED_BANDS) {
+    const allowed=parseEnvSet('ARK_ALLOWED_BANDS');
+    actions=actions.filter(a=>a.t==='g.bandSkip'||(a.t==='g.band'&&allowed.has(a.bandId)));
+    if(!actions.some(a=>a.t==='g.band'))throw new Error('No legal band in allowed_bands');
+  }
   const bannedBands=parseEnvSet('ARK_BAN_BANDS');
   const bannedBonds=parseEnvSet('ARK_BAN_BONDS');
   if(!forceBand&&!bannedBands.size&&!bannedBonds.size)return actions;

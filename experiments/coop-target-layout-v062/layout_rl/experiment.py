@@ -112,6 +112,18 @@ def validate_config(cfg):
             expected.update(death_base=-.20,death_per_round=-.05,death_cap=-.50)
         if any(cfg.get(k,1.)!=1. for k in ('hard_win_policy_weight','hard_boss_policy_weight')):
             raise ValueError('Outcome weighting is disabled for round team/personal GAE')
+    if 'allowed_bands' in cfg:
+        allowed=cfg['allowed_bands']
+        if (not isinstance(allowed,list) or len(allowed)!=4 or
+                any(not isinstance(b,str) for b in allowed) or len(set(allowed))!=4 or
+                not set(allowed)<=json.loads((DATA/'bands.json').read_text()).keys() or
+                cfg.get('ban_bands') or cfg.get('route_force_prob')):
+            raise ValueError('Expected four distinct allowed bands without conflicting draft rules')
+    if 'paired_win_weight' in cfg:
+        if (cfg.get('credit_assignment') != MODE_V3 or cfg['critic_warmup_updates'] != 0
+                or not 0 < cfg['paired_win_weight'] <= 1 or not cfg.get('reference_sha256')
+                or not cfg.get('reference_checkpoint')):
+            raise ValueError('Paired training needs a frozen expert and calibrated round critics')
     rw=cfg['reward']
     if any(rw.get(k)!=v for k,v in expected.items()) or any(k not in expected and k not in optional_reward for k in rw):
         raise ValueError('Reward changes require an explicit collector/GAE implementation change')
@@ -192,6 +204,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     broadcast_model(model,src=0)
     oldcfg=payload['training_config']
     if warm_restart:
+        if cfg.get('paired_win_weight') and (digest(checkpoint)!=cfg['reference_sha256']
+                or oldcfg.get('credit_assignment')!=MODE_V3
+                or payload['extra']['update']!=oldcfg.get('critic_warmup_updates')):
+            raise ValueError('Expected the frozen expert checkpoint at the end of critic warmup')
         if payload.get('config')!=cfg['model']:raise ValueError('Warm-restart model architecture differs from checkpoint')
         if oldcfg.get('schema') not in (cfg.get('schema'),'target-layout-distill/1'):raise ValueError('Warm-restart schema differs from checkpoint')
         if payload['extra'].get('initialization')!=cfg.get('initialization'):raise ValueError('Warm-restart initialization lineage differs from checkpoint')
@@ -224,7 +240,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
             if not replay_buffer.load(seed_path):raise FileNotFoundError(f'Missing win_replay seed_file: {seed_path}')
     if repository_recipe:
         if best is not None:best=tuple(best)
-        if cfg['reference_coefficient']>0:
+        if cfg['reference_coefficient']>0 or cfg.get('paired_win_weight'):
             reference_path=ROOT/cfg['reference_checkpoint']
             if digest(reference_path)!=cfg['reference_sha256']:raise ValueError('Frozen BC reference digest changed')
             # Model construction must not advance the learner's checkpoint RNG stream.
@@ -283,6 +299,12 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
             emit(dict(event='room_skipped',worker=data['worker'],case=data['case'],
                 discarded_transitions=data['discarded_transitions'],training=data['training'],error=data['error'][-400:]))
     recovery=dict(skip_failed_rooms=True,error_callback=room_error) if cfg.get('skip_failed_rooms') else {}
+    def check_drafts(rooms):
+        if cfg.get('allowed_bands'):
+            allowed=set(cfg['allowed_bands'])
+            for r in rooms:
+                if set(r['bands_by_seat'])!=allowed:
+                    raise RuntimeError(f"Unexpected draft for seed {r['seed']}: {r['bands_by_seat']}")
     def evaluate(pool,number,policy=None):
         cases=[dict(mode=m,seed=cfg['eval_seed']+i,split='validation',update=number)
             for i in range(cfg['eval_episodes_per_mode']) for m in cfg['eval_modes']]
@@ -300,6 +322,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
             stats=merge_rollout_stats(all_gather_object(local_stats))
         else:
             results,stats=local_results,local_stats
+        check_drafts(results)
         stats.update(requested_by_mode={m:cfg['eval_episodes_per_mode'] for m in cfg['eval_modes']},update=number,precision='bf16' if cfg.get('evaluation_bf16',False) else 'float32',by_mode={m:dict(games=sum(r['mode']==m for r in results),
             wins=sum(r['victory'] for r in results if r['mode']==m),hidden_reached=sum(r['hidden_reached'] for r in results if r['mode']==m),
             hidden_cleared=sum(r['hidden_cleared'] for r in results if r['mode']==m)) for m in cfg['eval_modes']})
@@ -317,6 +340,8 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
     progress(dict(phase='starting',first_update=first,initialization=cfg['initialization'],world_size=world_size,effective_learning_rates={g['name']:g['lr'] for g in optimizer.param_groups}))
     if cfg.get('engine_patch')=='pegasus-addition-v1':os.environ['ARK_ENGINE_PEGASUS_FIX']='1'
     else:os.environ.pop('ARK_ENGINE_PEGASUS_FIX',None)
+    if cfg.get('allowed_bands'):os.environ['ARK_ALLOWED_BANDS']=','.join(cfg['allowed_bands'])
+    else:os.environ.pop('ARK_ALLOWED_BANDS',None)
     ban_bands=[str(x).strip() for x in (cfg.get('ban_bands') or ()) if str(x).strip()]
     ban_bonds=[str(x).strip() for x in (cfg.get('ban_bonds') or ()) if str(x).strip()]
     if ban_bands:os.environ['ARK_BAN_BANDS']=','.join(ban_bands)
@@ -429,9 +454,25 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                 def collection_progress(x):
                     if cfg.get('credit_assignment'):x=dict(x,**memory_check(cfg))
                     progress(dict(x,update=number,phase='collecting'))
+                paired=bool(cfg.get('paired_win_weight'))
                 episodes,local_results,local_rollout=pool.collect(model,local_cases,version=number,temperature=1.,cap=cfg['prep_cap'],training=True,bf16=cfg['bf16'],device=device,
-                    result_callback=result if is_main else None,progress_callback=collection_progress if is_main else None,**recovery)
+                    result_callback=result if is_main and not paired else None,progress_callback=collection_progress if is_main else None,**recovery)
+                check_drafts(local_results)
                 if repository_recipe:reweight_rooms(episodes,local_results,cfg)
+                if paired:
+                    from .paired import expert_cases,attach_pairs,pair_summary
+                    progress(dict(phase='expert',update=number))
+                    _,expert_results,expert_stats=pool.collect(bc_reference,expert_cases(local_results),
+                        version=number,temperature=0.,cap=cfg['prep_cap'],training=False,
+                        bf16=cfg.get('evaluation_bf16',False),device=device,
+                        progress_callback=(lambda x:progress(dict(x,update=number,phase='expert'))) if is_main else None,
+                        **recovery)
+                    check_drafts(expert_results)
+                    attach_pairs(episodes,local_results,expert_results,expert_stats['sim_errors'])
+                    local_rollout['elapsed_sec']+=expert_stats['elapsed_sec']
+                    if is_main:
+                        for r in local_results:result(r)
+                    del expert_results
                 if ddp:
                     all_res=all_gather_object(local_results)
                     room_results=[r for shard in all_res for r in shard]
@@ -441,6 +482,10 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
                     rollout=merge_rollout_stats(all_gather_object(local_rollout))
                 else:
                     room_results,rollout=local_results,local_rollout
+                if paired:
+                    rollout['paired']=pair_summary(room_results)
+                    rollout['paired']['expert_seconds']=all_reduce_scalar(expert_stats['elapsed_sec'],'max',device) if ddp else expert_stats['elapsed_sec']
+                    progress(dict(phase='paired',update=number,**rollout['paired']))
                 collection_memory=memory_check(cfg) if cfg.get('credit_assignment') else None
                 if cfg.get('credit_assignment'):rollout['diagnostics']=result_diagnostics(room_results,cfg)
                 rollout['by_mode']={m:dict(games=sum(r.get('mode')==m for r in room_results),
