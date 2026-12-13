@@ -75,4 +75,5 @@ class JointTraining(unittest.TestCase):
             _,restored,_,payload=load(p,obj.catalog,'cpu')
             self.assertEqual(payload['extra']['update'],1)
             torch.testing.assert_close(restored.coop_heads.state_dict(),opt.coop_heads.state_dict())
-            torch.testing.assert_close(restored.state_dict(),opt.state_dict())
+            self.assertEqual(restored.state_dict()['param_groups'],opt.state_dict()['param_groups'])
+            torch.testing.assert_close(restored.state_dict()['state'],opt.state_dict()['state'])
