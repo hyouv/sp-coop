@@ -183,6 +183,8 @@ def format_update_summary(metrics,room_results=None):
     ro_s=float(ro.get('elapsed_sec',0.))
     opt_s=float(metrics.get('optimizer_seconds',0.))
     aux_s=f" aux={float(metrics['aux_loss']):.3f}(v:{float(metrics.get('aux_victory_acc',0.)):.2f})" if 'aux_loss' in metrics else ''
+    if 'coop_public' in metrics:
+        aux_s=f" coop_actor={metrics['coop_public']:.4f} coop_critic={metrics['coop_central']:.4f}"
     rep_s=''
     if 'replay_buffer_episodes' in metrics:
         rep_eps=int(metrics['replay_buffer_episodes'])
