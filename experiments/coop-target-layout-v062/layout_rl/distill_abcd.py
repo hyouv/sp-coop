@@ -46,7 +46,7 @@ from .observation import pack_observations, pad_pointer_mask
 from .ppo import ACTION_KEYS, MASK_KEYS, make_optimizer
 from .repository_ppo import progress_reward
 from .rollout_storage import pack_rollout_observation, row_observation
-from stronghold_rl.catalog import get_catalog
+from .solo_curriculum import get_catalog
 from stronghold_rl.model import amp_autocast
 
 
@@ -774,7 +774,7 @@ def main() -> None:
                 val_res_file.unlink()
             except FileNotFoundError:
                 pass
-            modes_str = " ".join(f"{m.replace('mode_single_', 'S')}:{v}" for m, v in res["by_mode"].items())
+            modes_str = " ".join(f"{m.replace('mode_single_', 'N')}:{v}" for m, v in res["by_mode"].items())
             log_line(
                 f"VAL step={step:05d} | wr={res['wr']:.4f} ({res['wins']}/{res['episodes']}) rnd={res['rnd']:.2f} | "
                 f"{modes_str} | lay_blk={res['lay_blk']} err={res['err']} | bands={res['top_bands']}"
