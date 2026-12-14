@@ -19,7 +19,7 @@ import torch
 
 from stronghold_sim import WorkerError
 from .timed_client import TimedRoomClient as RoomClient
-from stronghold_rl.catalog import get_catalog
+from .solo_curriculum import get_catalog
 from .observation import encode_observation,pack_observations
 from .runtime import ROOT, WORKER, DATA
 from .reward_tracking import RewardTracker

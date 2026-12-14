@@ -14,3 +14,5 @@ __pycache__/
 **/source_snapshot/
 coop_local/experiment.json
 .DS_Store
+
+/experiments/coop-target-layout-v062/diagnostics/

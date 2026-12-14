@@ -18,7 +18,7 @@ from .pool import LayoutPool
 from .ppo import make_optimizer,update,validate_kl_mode
 from .checkpoint import save,load
 from .plateau import plateau_status
-from stronghold_rl.catalog import get_catalog
+from .solo_curriculum import get_catalog
 from coop_local.experiment import Resources,atomic_json,emit
 
 def digest(path):
