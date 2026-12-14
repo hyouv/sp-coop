@@ -17,7 +17,12 @@ class SoloCurriculumTest(unittest.TestCase):
         const room = new LayoutSession({headless:false});
         const result = {};
         try {
-          for (const mode of [...Array.from({length:6}, (_,i)=>'mode_single_'+(20+i)), 'mode_multi_hard']) {
+          const modes = [
+            ...Array.from({length:11}, (_,i)=>'mode_single_'+(20+i)),
+            'mode_multi_hard',
+            'mode_multi_abyss',
+          ];
+          for (const mode of modes) {
             const frame = room.reset(9123,mode,0,true);
             const gd = room.match.gd;
             const solo = mode.startsWith('mode_single_');
@@ -42,20 +47,33 @@ class SoloCurriculumTest(unittest.TestCase):
         rows = json.loads(subprocess.check_output(
             ['node', '--input-type=module', '-e', script], cwd=ROOT))
         self.assertEqual(rows['mode_single_25'], rows['mode_multi_hard'])
-        self.assertNotIn('mode_single_25', original_catalog(DATA).mode_enemy_scale)
+        self.assertEqual(rows['mode_single_30'], rows['mode_multi_abyss'])
+        orig_scales = original_catalog(DATA).mode_enemy_scale
+        self.assertNotIn('mode_single_25', orig_scales)
+        self.assertNotIn('mode_single_30', orig_scales)
         cat = get_catalog(DATA)
-        for tier in range(20, 26):
-            mode = f'mode_single_{tier}'
-            for i, values in enumerate(rows[mode]['rounds']):
-                actual = cat.enemy_scale(mode, i + 1)
-                for x, key in zip(actual, ('atkMul', 'hpMul', 'speedMul')):
-                    self.assertAlmostEqual(x, values[key])
-                for key in ('atkMul', 'hpMul', 'speedMul', 'supplyHpMul'):
-                    a = rows['mode_single_20']['rounds'][i].get(key, 1)
-                    b = rows['mode_multi_hard']['rounds'][i].get(key, 1)
-                    self.assertAlmostEqual(values.get(key, 1), a * (b/a)**((tier-20)/5))
-            for boss, hp in rows[mode]['bosses'].items():
-                self.assertEqual(hp, cat.boss_pool_hp(boss, mode, 'ABYSS'))
+        segments = (
+            (20, 25, 'mode_single_20', 'mode_multi_hard'),
+            (25, 30, 'mode_multi_hard', 'mode_multi_abyss'),
+        )
+        for lo_tier, hi_tier, lo_mode, hi_mode in segments:
+            span = hi_tier - lo_tier
+            for tier in range(lo_tier, hi_tier + 1):
+                mode = f'mode_single_{tier}'
+                t = (tier - lo_tier) / span
+                for i, values in enumerate(rows[mode]['rounds']):
+                    actual = cat.enemy_scale(mode, i + 1)
+                    for x, key in zip(actual, ('atkMul', 'hpMul', 'speedMul')):
+                        self.assertAlmostEqual(x, values[key])
+                    for key in ('atkMul', 'hpMul', 'speedMul', 'supplyHpMul'):
+                        a = rows[lo_mode]['rounds'][i].get(key, 1)
+                        b = rows[hi_mode]['rounds'][i].get(key, 1)
+                        self.assertAlmostEqual(values.get(key, 1), a * (b / a) ** t)
+                    a_aspd = rows[lo_mode]['rounds'][i].get('aspdAdd', 0)
+                    b_aspd = rows[hi_mode]['rounds'][i].get('aspdAdd', 0)
+                    self.assertAlmostEqual(values.get('aspdAdd', 0), a_aspd * (1 - t) + b_aspd * t)
+                for boss, hp in rows[mode]['bosses'].items():
+                    self.assertEqual(hp, cat.boss_pool_hp(boss, mode, 'ABYSS'))
 
 
 if __name__ == '__main__':
