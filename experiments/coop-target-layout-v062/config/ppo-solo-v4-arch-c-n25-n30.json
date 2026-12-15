@@ -9,7 +9,8 @@
     "band_sarkazb",
     "band_lethania",
     "band_bonus",
-    "band_jesica"
+    "band_jesica",
+    "band_fund"
   ],
   "ban_bonds": [
     "ursusShip",
@@ -135,7 +136,7 @@
     "round_gae_lambda": 0.95,
     "lp_loss_start_round": 1
   },
-  "notes": "Solo Model C from N20-N25 last.pt (u600, 57.22% vs best 50.00%). N25 to N30 over 300 updates (600u total), banning A/B/D bands (weakness/sarkazb/bonus/jesica + legacy A/B bans) and core bonds (ursus/lethania/preci/kazimierz).",
+  "notes": "Solo Model C from N20-N25 last.pt (u600, 57.22% vs best 50.00%). N25 to N30 over 300 updates (600u total), banning A/B/D bands (weakness/sarkazb/bonus/jesica/fund + legacy A/B bans) and core bonds (ursus/lethania/preci/kazimierz).",
   "minimum_available_ram_gib": 4,
   "early_monitor_updates": 10,
   "early_eval_updates": [],
