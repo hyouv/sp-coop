@@ -27,6 +27,13 @@ class JointTraining(unittest.TestCase):
         self.assertEqual(repo.schedule(cfg,cfg['updates'])['train_probabilities'],[1.])
         with self.assertRaises(ValueError):
             validate_config(dict(cfg,seat_sync_interval=20))
+        annealed=dict(cfg,reference_coefficient=0.02,reference_coefficient_end=0.0,reference_anneal_updates=100,critic_warmup_updates=0)
+        validate_config(annealed)
+        self.assertAlmostEqual(repo.schedule(annealed,1)['reference_coefficient'],0.02)
+        self.assertAlmostEqual(repo.schedule(annealed,51)['reference_coefficient'],0.01)
+        self.assertAlmostEqual(repo.schedule(annealed,101)['reference_coefficient'],0.0)
+        with self.assertRaises(ValueError):
+            validate_config(dict(cfg,reference_coefficient_end=-0.01))
 
     def test_validation_schedule(self):
         cfg = self.cfg

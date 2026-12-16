@@ -41,8 +41,12 @@ def schedule(cfg,number):
     open_ent0=float(cfg.get('opening_entropy_coefficient',0.))
     open_ent1=float(cfg.get('opening_entropy_coefficient_end',open_ent0))
     reference=cfg['reference_coefficient']
-    if cfg.get('reference_anchor_mode')!='sampled_kl' and reference:
-        reference*=1-min(1.,step/cfg['reference_anneal_updates'])
+    if reference:
+        if cfg.get('reference_coefficient_end') is not None:
+            end_ref=float(cfg['reference_coefficient_end'])
+            reference=reference+(end_ref-reference)*min(1.,step/cfg['reference_anneal_updates'])
+        elif cfg.get('reference_anchor_mode')!='sampled_kl':
+            reference*=1-min(1.,step/cfg['reference_anneal_updates'])
     return dict(critic_only=critic_only,stage='critic' if critic_only else 'full',
         learning_rates=dict(actor=actor,adapter=actor*adapter_mult,layout=actor*layout_mult,critic=critic),
         entropy_coefficient=cfg['entropy_coefficient']+(cfg['entropy_coefficient_end']-cfg['entropy_coefficient'])*progress,

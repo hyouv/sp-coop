@@ -99,6 +99,7 @@ def validate_config(cfg):
         for key in ('actor_lr_end','critic_warmup_lr','critic_lr_min','critic_lr_mult'):
             if not np.isfinite(cfg[key]) or cfg[key]<=0:raise ValueError(key)
         if not np.isfinite(cfg['reference_coefficient']) or cfg['reference_coefficient']<0:raise ValueError('reference_coefficient')
+        if cfg.get('reference_coefficient_end') is not None and (not isinstance(cfg['reference_coefficient_end'],(int,float)) or not np.isfinite(cfg['reference_coefficient_end']) or cfg['reference_coefficient_end']<0):raise ValueError('reference_coefficient_end')
     elif cfg.get('ppo_recipe') is not None:raise ValueError('Unknown PPO recipe')
     optional_reward={'late_round_progress','late_round_start','boss_damage','lp_loss_start_round'} if cfg.get('ppo_recipe')=='repository-normal-v1' else set()
     if cfg.get('credit_assignment') == MODE_V3:
@@ -250,7 +251,7 @@ def train(cfg,output,checkpoint,device,resume=False,fork=False,reference_best=No
         if resume and joint:
             # Keep the same validation cases and scores when only cadence changes.
             mutable.update(('eval_every','early_eval_updates'))
-        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates','reward','win_replay','learning_rates','actor_lr_end','own_lp_weight','model_variant','ban_bands','ban_bonds','route_bands','route_force_prob'}
+        if fork:mutable|={'episodes_per_update','policy_backend','bf16','microbatch','engine_patch','notes','skip_failed_rooms','continue_until_stopped','performance','layout_ppo_mode','layout_policy_weight','hard_win_policy_weight','hard_boss_policy_weight','aux_coefficient','entropy_coefficient','entropy_coefficient_end','strategic_entropy_multiplier','strategic_entropy_coefficient','strategic_entropy_coefficient_end','adv_norm_mode','reference_anchor_mode','reference_coefficient_end','opening_return_mode','opening_entropy_coefficient','opening_entropy_coefficient_end','train_probabilities','train_probabilities_end','train_probabilities_anneal_updates','reward','win_replay','learning_rates','actor_lr_end','own_lp_weight','model_variant','ban_bands','ban_bonds','route_bands','route_force_prob'}
         if any(oldcfg.get(k)!=v for k,v in cfg.items() if k not in mutable):raise ValueError('Prepared checkpoint configuration differs; prepare a new initialization or use the saved config')
         if not resume and not fork and payload['extra']['update']!=0:raise ValueError('A new run must begin from its prepared update-0 checkpoint')
     if cfg['initialization']=='bot600_bc_from_random':
