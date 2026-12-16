@@ -57,24 +57,16 @@
   "optimizer_eps": 1e-08,
   "gae_lambda_intra": 0.995,
   "train_modes": [
-    "mode_multi_hard",
     "mode_multi_abyss"
   ],
   "train_probabilities": [
-    0.55,
-    0.45
+    1.0
   ],
-  "train_probabilities_end": [
-    0.2,
-    0.8
-  ],
-  "train_probabilities_anneal_updates": 200,
   "train_seed_base": 960000000,
   "eval_modes": [
-    "mode_multi_hard",
     "mode_multi_abyss"
   ],
-  "eval_episodes_per_mode": 48,
+  "eval_episodes_per_mode": 96,
   "eval_seed": 2800000,
   "eval_every": 20,
   "eval_initial": true,
@@ -106,7 +98,7 @@
     "death_per_round": -0.05,
     "death_cap": -0.5
   },
-  "notes": "Single-GPU (GPU 1) 1600-update 4-player co-op PPO warm-restarted from N25-N30 M0 best (step 2000, 58% zero-shot Multi Abyss) with round_team_personal_v3, 20u critic warmup, and annealed sampled_kl anchor (0.02 -> 0 over 200u).",
+  "notes": "Single-GPU (GPU 1) 1600-update 100% Multi Abyss 4-player co-op PPO warm-restarted from N25-N30 M0 best (step 2000) with round_team_personal_v3, 20u critic warmup, and annealed sampled_kl anchor (0.02 -> 0 over 200u).",
   "credit_assignment": "round_team_personal_v3",
   "local_penalty_divisor": 1,
   "minimum_available_ram_gib": 4,
